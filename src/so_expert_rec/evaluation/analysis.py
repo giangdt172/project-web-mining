@@ -697,6 +697,10 @@ def run_ablation_suite(
             start_date = tuned_config.splits.val_check_start
             end_date = tuned_config.splits.val_check_end
         elif split_name == "test_shift":
+            if not tuned_config.splits.has_shift_test():
+                raise ValueError("test_shift split is not configured (test_shift_start/end is null).")
+            assert tuned_config.splits.test_shift_start is not None
+            assert tuned_config.splits.test_shift_end is not None
             start_date = tuned_config.splits.test_shift_start
             end_date = tuned_config.splits.test_shift_end
         else:
@@ -880,6 +884,10 @@ def evaluate_distribution_shift(
     )
     b5_ref = b5_fusion_override or resolve_b5_fusion_reference(frozen_config)
 
+    if not frozen_config.splits.has_shift_test():
+        raise ValueError("test_shift split is not configured (test_shift_start/end is null).")
+    assert frozen_config.splits.test_shift_start is not None
+    assert frozen_config.splits.test_shift_end is not None
     shift_batches = load_eval_queries_by_month(
         processed_dir / "eval_queries.parquet",
         processed_dir / "labels.parquet",
@@ -1014,7 +1022,7 @@ def run_frozen_test_evaluation(
     }
 
     shift_section: dict[str, Any] | None = None
-    if run_shift:
+    if run_shift and frozen_config.splits.has_shift_test():
         shift_section = evaluate_distribution_shift(
             frozen_config=frozen_config,
             snapshots_dir=snapshots_dir,

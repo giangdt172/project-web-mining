@@ -31,6 +31,9 @@ def _split_bounds(cfg: ExperimentConfig, split: str) -> tuple[str, str]:
     if split == "val_check":
         return cfg.splits.val_check_start, cfg.splits.val_check_end
     if split == "test_shift":
+        if not cfg.splits.has_shift_test():
+            raise ValueError("test_shift split is not configured (test_shift_start/end is null).")
+        assert cfg.splits.test_shift_start is not None and cfg.splits.test_shift_end is not None
         return cfg.splits.test_shift_start, cfg.splits.test_shift_end
     return cfg.splits.test_main_start, cfg.splits.test_main_end
 

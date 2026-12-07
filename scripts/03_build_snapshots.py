@@ -50,7 +50,8 @@ def run_build_snapshots(
         months.extend(_months_between(cfg.splits.val_tune_start, cfg.splits.val_check_end))
     if split in ("test_main", "all"):
         months.extend(_months_between(cfg.splits.test_main_start, cfg.splits.test_main_end))
-    if split in ("test_shift", "all"):
+    if split in ("test_shift", "all") and cfg.splits.has_shift_test():
+        assert cfg.splits.test_shift_start is not None and cfg.splits.test_shift_end is not None
         months.extend(_months_between(cfg.splits.test_shift_start, cfg.splits.test_shift_end))
     months = sorted(set(months))
 

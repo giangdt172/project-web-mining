@@ -48,8 +48,21 @@ class SplitsConfig:
     val_check_end: str = "2021-12-31"
     test_main_start: str = "2022-01-01"
     test_main_end: str = "2022-09-30"
-    test_shift_start: str = "2023-07-01"
-    test_shift_end: str = "2024-06-30"
+    test_shift_start: str | None = "2023-07-01"
+    test_shift_end: str | None = "2024-06-30"
+    restrict_extraction_to_splits: bool = False
+
+    def has_shift_test(self) -> bool:
+        return bool(self.test_shift_start and self.test_shift_end)
+
+    def extraction_min_date(self) -> str:
+        return self.history_start
+
+    def extraction_max_date(self) -> str:
+        candidates = [self.history_end, self.val_tune_end, self.val_check_end, self.test_main_end]
+        if self.test_shift_end:
+            candidates.append(self.test_shift_end)
+        return max(candidates)
 
 
 @dataclass(frozen=True)
@@ -171,7 +184,18 @@ def load_config(path: Path) -> ExperimentConfig:
     )
 
     sp_d = _section(raw, "splits")
-    splits = SplitsConfig(**{k: str(v) for k, v in sp_d.items()}) if sp_d else SplitsConfig()
+    if sp_d:
+        sp_kwargs: dict[str, Any] = {}
+        for k, v in sp_d.items():
+            if k == "restrict_extraction_to_splits":
+                sp_kwargs[k] = bool(v)
+            elif v is None:
+                sp_kwargs[k] = None
+            else:
+                sp_kwargs[k] = str(v)
+        splits = SplitsConfig(**sp_kwargs)
+    else:
+        splits = SplitsConfig()
 
     cand_d = _section(raw, "candidates")
     w_val = cand_d.get("activity_window_days", 180)

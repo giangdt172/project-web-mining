@@ -439,3 +439,26 @@ def test_scripts_05_and_06_cli_end_to_end(tmp_path: Path) -> None:
     assert (out_06 / "segments_test_main.json").is_file()
     assert (out_06 / "responded_vs_useful_test_main.json").is_file()
     assert (out_06 / "latency_test_main.json").is_file()
+
+
+def test_frozen_test_skips_shift_when_shift_split_is_null(tmp_path: Path) -> None:
+    """Verify compact configs with test_shift_start/end = None run cleanly without shift test."""
+    from dataclasses import replace
+
+    cfg, store = _build_m5_synthetic_fixture(tmp_path)
+    no_shift_cfg = replace(
+        cfg,
+        splits=replace(cfg.splits, test_shift_start=None, test_shift_end=None),
+    )
+    out_dir = tmp_path / "out_no_shift"
+    report = run_frozen_test_evaluation(
+        frozen_config=no_shift_cfg,
+        snapshots_dir=no_shift_cfg.paths.snapshots_dir,
+        output_dir=out_dir,
+        store=store,
+        run_shift=True,
+        run_latency_benchmark=False,
+    )
+    assert report["test_shift"] is None
+    assert report["test_main"]["pool"]["num_queries"] == 3
+    assert (out_dir / "test_evaluation.json").is_file()

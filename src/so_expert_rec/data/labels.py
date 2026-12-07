@@ -439,14 +439,16 @@ def check_monthly_volumes(
 
     split_summary: dict[str, dict[str, int]] = {}
     if splits is not None:
-        windows = {
+        windows: dict[str, tuple[str, str]] = {
             "history": (splits.history_start[:7], splits.history_end[:7]),
             "val_tune": (splits.val_tune_start[:7], splits.val_tune_end[:7]),
             "val_check": (splits.val_check_start[:7], splits.val_check_end[:7]),
             "val_total": (splits.val_tune_start[:7], splits.val_check_end[:7]),
             "test_main": (splits.test_main_start[:7], splits.test_main_end[:7]),
-            "test_shift": (splits.test_shift_start[:7], splits.test_shift_end[:7]),
         }
+        if splits.has_shift_test():
+            assert splits.test_shift_start is not None and splits.test_shift_end is not None
+            windows["test_shift"] = (splits.test_shift_start[:7], splits.test_shift_end[:7])
         for name, (m_start, m_end) in windows.items():
             in_win = [r for r in monthly_records if m_start <= str(r["month"]) <= m_end]
             split_summary[name] = {
