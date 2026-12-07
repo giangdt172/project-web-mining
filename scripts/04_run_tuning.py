@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import time
 from pathlib import Path
 
@@ -150,6 +151,7 @@ def main() -> None:
             (tables_dir / "tuned_milestone2_config.yaml").write_text(
                 yaml.safe_dump(config_to_dict(m2_cfg), sort_keys=False), encoding="utf-8"
             )
+            gc.collect()
         elif args.stage2_from is not None:
             print(f"[M2] Loaded Milestone 2 tuned config from {args.stage2_from}")
 
@@ -183,6 +185,7 @@ def main() -> None:
             (tables_dir / "tuned_milestone3_config.yaml").write_text(
                 yaml.safe_dump(config_to_dict(m3_cfg), sort_keys=False), encoding="utf-8"
             )
+            gc.collect()
 
     if args.milestone == 3:
         print("[M3] Running Milestone 3 validation (B0–B5 + B4w_1hop, H1–H3 Holm, online PPR latency)...")

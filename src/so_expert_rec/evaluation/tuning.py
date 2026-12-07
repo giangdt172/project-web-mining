@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import itertools
 import json
 import time
@@ -1232,10 +1233,10 @@ def run_milestone3_tuning(
                 "pool_uids": pool_uids,
                 "asker_pos": asker_pos,
                 "tie_keys": tie_keys,
-                "b3_raw": b3_raw,
-                "b4w_raw": b4w_raw,
-                "b3_norm": normalize_component_scores(b3_raw),
-                "b4w_norm": normalize_component_scores(b4w_raw),
+                "b3_raw": b3_raw.astype(np.float32, copy=False),
+                "b4w_raw": b4w_raw.astype(np.float32, copy=False),
+                "b3_norm": normalize_component_scores(b3_raw).astype(np.float32, copy=False),
+                "b4w_norm": normalize_component_scores(b4w_raw).astype(np.float32, copy=False),
             }
         )
 
@@ -1765,18 +1766,18 @@ def run_milestone4_tuning(
                 "asker_pos": asker_pos,
                 "pi_mat": pi_mat,
                 "tie_keys": tie_keys,
-                "b3_raw": b3_raw,
-                "b3_norm": normalize_component_scores(b3_raw),
+                "b3_raw": b3_raw.astype(np.float32, copy=False),
+                "b3_norm": normalize_component_scores(b3_raw).astype(np.float32, copy=False),
                 "ret_idx_max": ret_idx_max,
                 "ret_scores_max": ret_scores_max,
             }
         )
 
-    def _eval_month_scores(month_scores: list[np.ndarray]) -> tuple[float, float, float, np.ndarray]:
+    def _eval_month_scores(month_score_iter) -> tuple[float, float, float, np.ndarray]:
         ndcg_all: list[np.ndarray] = []
         rec10_all: list[np.ndarray] = []
         mrr10_all: list[np.ndarray] = []
-        for mb, scores in zip(month_base, month_scores):
+        for mb, scores in zip(month_base, month_score_iter):
             k_top = min(10, len(mb["pool_uids"]))
             ranked_pos = rank_candidates_with_tie_break(scores, mb["asker_pos"], mb["tie_keys"], top_k=k_top)
             ranked_uids = (
@@ -1824,8 +1825,9 @@ def run_milestone4_tuning(
             r_idx = mb["ret_idx_max"][:, :k_val]
             r_sc = mb["ret_scores_max"][:, :k_val]
             t_raw = score_b6_text_sim(r_idx, r_sc, mb["qu_qtau"], mb["pool_idx"])
-            txt_raw_by_m.append(t_raw)
-            txt_norm_by_m.append(normalize_component_scores(t_raw))
+            txt_raw_by_m.append(t_raw.astype(np.float32, copy=False))
+            txt_norm_by_m.append(normalize_component_scores(t_raw).astype(np.float32, copy=False))
+            del t_raw
 
         for gamma_val in gamma_vals:
             ppr_raw_by_m: list[np.ndarray] = []
@@ -1844,19 +1846,21 @@ def run_milestone4_tuning(
                     tol=m3_config.graph.ppr_tol,
                     max_iter=m3_config.graph.ppr_max_iter,
                 )
-                ppr_raw_by_m.append(p_raw)
-                ppr_norm_by_m.append(normalize_component_scores(p_raw))
+                ppr_raw_by_m.append(p_raw.astype(np.float32, copy=False))
+                ppr_norm_by_m.append(normalize_component_scores(p_raw).astype(np.float32, copy=False))
+                del p_raw
 
-            # 1. RRF (parameter-free)
-            rrf_scores_by_m = [
+            # 1. RRF (parameter-free) — stream one month at a time to bound peak RAM
+            rrf_scores_iter = (
                 fuse_rrf(
                     {"expertise": mb["b3_raw"], "ppr": ppr_raw_by_m[idx], "text_sim": txt_raw_by_m[idx]},
                     rrf_k=m3_config.retrieval.rrf_k,
                     tie_break_keys=mb["tie_keys"],
                 )
                 for idx, mb in enumerate(month_base)
-            ]
-            r_ndcg, r_rec10, r_mrr10, r_per_q = _eval_month_scores(rrf_scores_by_m)
+            )
+            r_ndcg, r_rec10, r_mrr10, r_per_q = _eval_month_scores(rrf_scores_iter)
+            del ppr_raw_by_m
             all_trials.append(
                 {
                     "top_k": k_val,
@@ -1877,7 +1881,7 @@ def run_milestone4_tuning(
             for w_exp, w_ppr, w_txt in simplex_weights:
                 if w_txt <= 0.0 and not (gamma_val > 0.0 and w_ppr > 0.0):
                     continue
-                lin_scores_by_m = [
+                lin_scores_iter = (
                     fuse_linear(
                         {
                             "expertise": mb["b3_norm"],
@@ -1887,8 +1891,8 @@ def run_milestone4_tuning(
                         {"expertise": w_exp, "ppr": w_ppr, "text_sim": w_txt},
                     )
                     for idx, mb in enumerate(month_base)
-                ]
-                l_ndcg, l_rec10, l_mrr10, l_per_q = _eval_month_scores(lin_scores_by_m)
+                )
+                l_ndcg, l_rec10, l_mrr10, l_per_q = _eval_month_scores(lin_scores_iter)
                 w_dict = {"expertise": w_exp, "ppr": w_ppr, "text_sim": w_txt}
                 all_trials.append(
                     {
@@ -1919,6 +1923,10 @@ def run_milestone4_tuning(
                         "weights": w_dict,
                     }
                     best_lin_per_q = l_per_q
+            del ppr_norm_by_m
+            gc.collect()
+        del txt_raw_by_m, txt_norm_by_m
+        gc.collect()
 
     # Parsimony step 1: adopt linear over parameter-free RRF only if CI of (best_lin - best_rrf) > 0
     lin_vs_rrf_delta, lin_vs_rrf_lo, lin_vs_rrf_hi = paired_bootstrap_ci(

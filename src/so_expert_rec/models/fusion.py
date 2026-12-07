@@ -85,12 +85,13 @@ def fuse_linear(
     """Weighted linear fusion S = sum_c lambda_c * z_c with weights on the simplex."""
     if not normalized_components:
         raise ValueError("normalized_components must be non-empty.")
-    first = next(iter(normalized_components.values()))
-    fused = np.zeros_like(first, dtype=np.float64)
-    for name, comp in normalized_components.items():
+    arrays = [np.asarray(c) for c in normalized_components.values()]
+    out_dtype = np.float32 if all(a.dtype == np.float32 for a in arrays) else np.float64
+    fused = np.zeros(arrays[0].shape, dtype=out_dtype)
+    for (name, _), arr in zip(normalized_components.items(), arrays):
         w = float(weights.get(name, 0.0))
         if w != 0.0:
-            fused += w * np.asarray(comp, dtype=np.float64)
+            fused += out_dtype(w) * arr.astype(out_dtype, copy=False)
     return fused
 
 
@@ -102,26 +103,34 @@ def rank_candidates_with_tie_break(
 ) -> np.ndarray:
     """Exclude query askers and rank candidates descending using identical per-question tie-break keys.
 
-    Args:
-        scores: `(B, P)` array of scores over the shared candidate pool.
-        asker_pool_positions: `(B,)` int array; `-1` if the query's asker is not in the pool,
-            otherwise the column index in `[0, P)` to exclude.
-        tie_break_keys: `(B, P)` deterministic random float keys shared across all systems.
-        top_k: Optional cutoff; returns `(B, min(top_k, P))` pool indices if provided, else `(B, P)`.
-
-    Returns:
-        Integer array of pool column indices ordered best-to-worst per query.
+    Uses exact tie-preserving `argpartition` when `top_k << n_pool` and avoids copying the full
+    `(B, P)` score matrix, dramatically reducing memory and runtime on large candidate pools.
     """
-    arr = np.asarray(scores, dtype=np.float64).copy()
+    arr = np.asarray(scores)
     n_queries, n_pool = arr.shape
     k = n_pool if top_k is None else min(int(top_k), n_pool)
     ranked = np.empty((n_queries, k), dtype=np.int64)
+    if k == 0:
+        return ranked
 
+    use_partition = top_k is not None and n_pool > max(64, 4 * k)
     for i in range(n_queries):
+        row = np.array(arr[i], dtype=np.float64, copy=True)
         asker_pos = int(asker_pool_positions[i])
         if 0 <= asker_pos < n_pool:
-            arr[i, asker_pos] = -np.inf
-        order = np.lexsort((-tie_break_keys[i], -arr[i]))
+            row[asker_pos] = -np.inf
+
+        if use_partition:
+            # Find the k-th largest score (0-indexed k-1 in descending order)
+            part = np.argpartition(-row, k - 1)
+            kth_val = row[part[k - 1]]
+            cand = np.flatnonzero(row >= kth_val)
+            if cand.size <= n_pool // 2:
+                sub_order = np.lexsort((-tie_break_keys[i, cand], -row[cand]))
+                ranked[i] = cand[sub_order[:k]]
+                continue
+
+        order = np.lexsort((-tie_break_keys[i], -row))
         ranked[i] = order[:k]
 
     return ranked

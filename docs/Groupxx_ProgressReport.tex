@@ -1,0 +1,261 @@
+% Build: latexmk -pdf -outdir=/tmp/so-progress-report-build docs/Groupxx_ProgressReport.tex
+% Or: tectonic --outdir /tmp/so-progress-report-build docs/Groupxx_ProgressReport.tex
+% Replace xx in the group macro and both output filenames before submission.
+% Results are transcribed from the repository milestone logs, not rerun here.
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=18mm,headheight=14pt,headsep=3mm,footskip=9mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,booktabs,tabularx,array,enumitem,xcolor}
+\usepackage{titlesec,fancyhdr}
+\usepackage[colorlinks=true,urlcolor=blue!55!black,linkcolor=blue!55!black]{hyperref}
+
+\newcommand{\groupnumber}{xx}
+\newcommand{\repo}{https://github.com/giangdt172/project-web-mining}
+\newcommand{\source}[2]{\href{\repo/blob/20d9c15/#1}{#2}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.15}
+\setlist{leftmargin=*,itemsep=3pt,topsep=3pt,parsep=0pt}
+\titleformat{\section}{\large\bfseries\color{blue!40!black}}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{10pt}{5pt}
+\titlespacing*{\subsection}{0pt}{6pt}{2pt}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Group\groupnumber\ --- Progress Report}
+\fancyhead[R]{\small Quality-Aware Expert Recommendation}
+\fancyfoot[C]{\small\thepage\ / 3}
+\renewcommand{\headrulewidth}{0.3pt}
+\hypersetup{pdftitle={Group\groupnumber\ Progress Report: Quality-Aware Expert Recommendation},
+  pdfauthor={Group\groupnumber},pdfsubject={Web Mining project progress report}}
+
+\begin{document}
+\thispagestyle{plain}
+\begin{center}
+  {\LARGE\bfseries Quality-Aware Expert Recommendation}\\[3pt]
+  {\large via Heterogeneous Graph Mining}\\[6pt]
+  {\bfseries Group\groupnumber\ --- Progress Report}\\[2pt]
+  {23 November 2026}\\[4pt]
+  \small Code: \url{https://github.com/giangdt172/project-web-mining}
+\end{center}
+\vspace{-5pt}
+
+\section{Problem statement}
+A user who frequently answers questions is not necessarily the best person to
+answer a particular new question. Our project studies \textbf{expert recommendation}:
+given a Stack Overflow question's initial title, body, tags, and posting time,
+rank eligible users by their likelihood of providing a useful answer. All ranking
+evidence must precede the question. The intended output is a ranked expert list,
+eventually accompanied by relevant tags and historical answers as explanations.
+
+\textbf{Illustrative example.} A new question asks, \emph{Why does PyTorch run out
+of CUDA memory during training?} Suppose Alice and Bob are both active candidates.
+Alice has recently written positively voted or accepted answers about GPU memory;
+Bob has higher overall reputation but mostly answers unrelated questions.
+We want to determine whether Alice's relevant answer history is a better ranking
+signal than Bob's general popularity. This scenario illustrates the task; it is
+not an observed experimental result.
+
+The central question is whether answer quality, relationships among historical
+questions and users, and question-text matching improve recommendations beyond
+activity-based ranking. We evaluate these questions through explicit comparisons
+and retain the simpler system when added complexity has no demonstrated benefit.
+
+\section{Datasets and evaluation protocol}
+\textbf{Target and development data.} The target is a Stack Overflow dump filtered
+to a cluster seeded by \texttt{pytorch}, \texttt{tensorflow}, \texttt{keras}, and
+\texttt{cuda}, expanded through tag co-occurrence. Current experiments use a smaller
+\textbf{Data Science Stack Exchange dump} (\texttt{sample\_ds}), seeded by
+deep-learning, neural-network, PyTorch, TensorFlow, and Keras: 36,322 questions
+scanned, 30,971 retained, and 232 qualifying cluster tags. These are development
+results, not full Stack Overflow results.
+
+\textbf{Records and labels.} \texttt{Posts} provides questions, answers, authors,
+tags, and timestamps; \texttt{Votes} provides dated acceptance/up/down events;
+\texttt{PostHistory} supplies initial query revisions and duplicate-closure evidence.
+\texttt{Tags} and optional synonyms support canonicalization. Eligible answers arrive
+within 7 days, have an owner, and are neither self-answers nor community wiki.
+Relevance is 2 for acceptance within 30 days of the answer, otherwise 1 for net
+score $\geq 1$ within that window, and 0 otherwise. A useful answer has relevance
+1 or 2; a secondary label measures any eligible response. Evaluation excludes
+duplicate-closed questions and incomplete label horizons, and requires at least
+one useful answer.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l r Y@{}}
+\toprule
+Split & Question dates & Useful queries & Purpose / status \\
+\midrule
+History & Jan 2017--Jun 2021 & 9,767 & Historical evidence \\
+Validation: tune & Jul--Oct 2021 & 458 & Hyperparameter selection \\
+Validation: check & Nov--Dec 2021 & 225 & Held-out validation check \\
+Main test & Jan--Sep 2022 & 871 & Evaluation pending \\
+Shift test & Jul 2023--Jun 2024 & 610 & Evaluation pending \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\vspace{-5pt}
+{\small Development-dump counts of questions with useful labels, not total records.
+Source: \source{docs/milestone_1_implementation.md}{Milestone 1 log}.}
+
+Each query month's features use only events before the month's first day.
+All systems rank the same active-user pool, excluding the asker, with no sampled
+negatives. Validation selected a 365-day activity window. Over 683 validation
+queries, 82.43\% have a useful answerer in the pool; 17.58\% of positive
+query--answerer pairs involve users with no previous cluster history.
+
+\newpage
+\section{Research hypotheses}
+Each hypothesis predicts a higher mean \textbf{NDCG@10}, which rewards placing
+useful answerers near the top and gives accepted answers greater relevance.
+Comparisons use identical queries, temporal cutoffs, and candidate eligibility.
+
+\textbf{H1 --- Quality-aware expertise improves on answer frequency.}
+A user's record of useful answers on relevant tags should predict future useful
+answers better than activity alone. Compare \textbf{B3}, quality-aware tag
+expertise, with \textbf{B2}, recency-weighted answer counts, using the same recency
+decay and query-tag weights. B3 includes quality smoothing, so this evaluates the
+complete expertise score.
+
+\textbf{H2 --- Historical links add value beyond direct tag expertise.}
+Relationships among tags, past questions, and their answerers should provide
+information beyond a user's aggregated tag history. Compare \textbf{B5}, which
+combines B3 with a link-based Personalized PageRank (PPR) score, against
+\textbf{B3} alone. This tests whether graph scoring adds predictive value.
+
+\textbf{H3 --- Quality-aware graph evidence improves on graph structure alone.}
+Links supported by useful, recent answers should contribute more than links
+supported by weak answers. Compare \textbf{B4w}, quality-weighted PPR with leak mass
+that reduces propagation from weak evidence, against \textbf{B4}, unweighted PPR
+without that leak. Keep the graph schema and damping equal. This tests weighting
+and leak mass jointly.
+
+\textbf{H4 --- Question text adds information beyond tags.}
+Questions sharing tags may require different specialists; matching their specific
+content should improve ranking. Compare the validation-selected \textbf{B6}, which
+uses BM25 text retrieval, against the fixed \textbf{B5} reference. B6's fusion weights
+are reselected on validation, so this compares the selected text-enabled system,
+rather than an isolated addition with every other weight held fixed.
+
+\section{Current experiment results}
+\textbf{Setup.} Tune on July--October 2021 and check on November--December.
+The tables summarize all six validation months ($N=683$), including tuning queries;
+these are preliminary comparisons, not independent test estimates.
+B2/B3 share 365-day decay; B4/B4w share damping 0.5. Fusion weights apply to
+normalized scores. R@k denotes Recall@k; MRR@10 measures the first useful hit.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l Y r r r r@{}}
+\toprule
+System & Ranking evidence & NDCG@10 & R@5 & R@10 & MRR@10 \\
+\midrule
+B0 & Recent tag activity & 0.2736 & 0.3461 & 0.4344 & 0.2347 \\
+B1 & Cluster-vote reputation proxy & 0.1308 & 0.1702 & 0.2369 & 0.1008 \\
+B2 & Recency-weighted activity & 0.2897 & 0.3497 & 0.4352 & 0.2573 \\
+B3 & Quality-aware tag expertise & 0.3029 & 0.3509 & 0.4392 & 0.2742 \\
+B4 & Unweighted graph PPR & 0.2408 & 0.2884 & 0.3614 & 0.2142 \\
+B4w & Quality-weighted graph PPR & 0.2537 & 0.2994 & 0.3758 & 0.2261 \\
+B5 & $0.9$ expertise $+\,0.1$ PPR & 0.3014 & 0.3538 & 0.4378 & 0.2722 \\
+\textbf{B6} & $0.9$ expertise $+\,0.1$ TextSim & \textbf{0.3099} & \textbf{0.3582} & \textbf{0.4466} & \textbf{0.2814} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\vspace{-5pt}
+Paired bootstrap 95\% confidence intervals (CIs) describe NDCG@10 differences.
+Two-sided paired randomization tests use Holm correction across the four hypotheses;
+statistical evidence is assessed at the 0.05 level.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l Y r l r@{}}
+\toprule
+ & Comparison & $\Delta$ NDCG@10 & Bootstrap 95\% CI & Holm $p$ \\
+\midrule
+H1 & B3 $-$ B2 & $+0.0133$ & $[+0.0022,\,+0.0235]$ & 0.0366 \\
+H2 & B5 $-$ B3 & $-0.0015$ & $[-0.0044,\,+0.0010]$ & 0.2827 \\
+H3 & B4w $-$ B4 & $+0.0129$ & $[+0.0064,\,+0.0195]$ & 0.0016 \\
+H4 & B6 $-$ B5 & $+0.0085$ & $[-0.0005,\,+0.0174]$ & 0.0960 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\vspace{-5pt}
+{\small Source: \source{docs/milestone_4_implementation.md}{Milestone 4 validation log}.
+Values are transcribed from the documented run; raw run artifacts are absent from
+this checkout. Differences use unrounded per-query scores.}
+
+\newpage
+\subsection{Interpretation and limits of the current evidence}
+\textbf{H1 and H3 have preliminary validation support.} Quality-aware expertise
+outperforms activity, and the weighted/leaky graph outperforms the unweighted
+graph. \textbf{H2 has no demonstrated gain}: adding tag-based PPR to B3 slightly
+reduces NDCG@10. \textbf{H4 remains inconclusive}: B6's improvement over B5 is not
+significant after correction, which does not establish that text is ineffective.
+
+The selected B6 retrieves 100 similar questions and combines expertise with
+\emph{TextSim}, crediting users for useful answers to those questions.
+Its graph-score and question-seed weights are zero, so its best score does not
+demonstrate a benefit from graph propagation. On 225 held-out validation queries,
+B6 scores 0.3313 NDCG@10 versus 0.3317 for B3.
+\textbf{B3 remains the simpler reference} pending independent evaluation.
+
+Recommendations remain concentrated: the top 1\% most-recommended users occupy
+85.7\% of B6's top-five slots. Labels identify observed useful answerers, not every
+qualified expert. Full Stack Overflow performance remains untested.
+
+\section{System requirements, design, and implementation progress}
+\textbf{Requirements and current design.} Accept initial question text, tags, and
+time; rank eligible experts; and eventually show supporting answers with links and
+attribution. Enforce historical cutoffs, asker exclusion, and repeatable evaluation.
+The implemented offline pipeline streams XML to Parquet, builds monthly expertise,
+graph, and BM25 snapshots, and runs validation comparisons. Cached scores support
+inference; a user-facing service remains planned.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{29mm} Y Y@{}}
+\toprule
+Area & Current stage & Next steps \\
+\midrule
+Data pipeline & Extraction, labels, vote precomputation, and monthly snapshots implemented (scripts 01--03). & Audit initial revisions, horizons, full-dump volume, and provenance. \\
+Ranking and validation & B0--B6, graph PPR, BM25, tuning, and significance checks implemented (script 04). & Validate on the larger dataset; freeze the selected configuration. \\
+Final evaluation & Test/ablation CLIs and analysis functions are placeholders. & Complete scripts 05--06, segmented analysis, and shift evaluation. \\
+Dense retrieval & Kaggle embedding notebook and artifact tests prepared; real embeddings not supplied. & Generate MiniLM/BGE artifacts, implement dense search, and integrate hybrid retrieval. \\
+Demo / presentation & Graph visualizations implemented (script 07); API and explanation assembly are placeholders. & Build a minimal question-to-expert demonstration with evidence and attribution. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Next steps for the final report and presentation}
+\begin{enumerate}
+\item \textbf{Finalize data and safeguards.} Extract full Stack Overflow data;
+target 50k--150k historical questions, at least 2,000 validation queries, and
+3,000 main-test queries. Recheck the 7/30-day horizons: sample capture is 73.9\%
+of answers and 47.4\% of votes, below the 85--90\% design target. Audit missing
+initial revisions that currently fall back to dump text.
+\item \textbf{Complete independent evaluation.} Run matched ablations to isolate
+quality smoothing, graph weighting/leak mass, and text contributions. Choose variants
+on validation, freeze settings, then evaluate the main and separate shift tests.
+Report confidence intervals, segments, candidate recall, cold starts,
+concentration, and latency.
+\item \textbf{Prepare final deliverables.} Present H1--H4 with their comparisons
+and evidence, dataset and horizon plots, result/ablation tables, and limitations.
+Show one explained recommendation and runnable configurations; optional demo and
+learning-to-rank work follow core evaluation.
+\end{enumerate}
+
+\vfill
+{\footnotesize\textbf{Sources:}
+\source{docs/stack_overflow_quality_aware_expert_recommendation_v3.md}{v3 design};
+\source{docs/milestone_1_implementation.md}{Milestone 1};
+\source{docs/milestone_2_implementation.md}{Milestone 2};
+\source{docs/milestone_3_implementation.md}{Milestone 3};
+\source{docs/milestone_4_implementation.md}{Milestone 4};
+and local embedding preparation/source code. Links pin committed sources to
+\texttt{20d9c15}; embedding preparation includes working-tree additions.}
+\end{document}

@@ -72,6 +72,17 @@ def test_tie_breaking_is_deterministic_and_shared_across_systems() -> None:
     # Asker (pos 2) must NEVER appear in top-4 for Q101
     assert 2 not in ranked_a[0]
 
+    # Large pool (triggers argpartition fast path): must match full lexsort bit-for-bit with ties
+    rng = np.random.default_rng(123)
+    n_q, n_pool, k = 8, 250, 10
+    big_scores = rng.choice([0.0, 0.0, 0.5, 1.0, 2.0], size=(n_q, n_pool))
+    big_qids = np.arange(1000, 1000 + n_q, dtype=np.int64)
+    big_keys = make_tie_break_keys(big_qids, num_pool_users=n_pool, seed=42)
+    big_askers = np.array([0, 5, -1, 10, 249, 12, -1, 3], dtype=np.int64)
+    fast_ranked = rank_candidates_with_tie_break(big_scores, big_askers, big_keys, top_k=k)
+    full_ranked = rank_candidates_with_tie_break(big_scores, big_askers, big_keys, top_k=None)[:, :k]
+    assert np.array_equal(fast_ranked, full_ranked)
+
 
 def test_graded_ndcg_gini_and_holm_correction() -> None:
     """Verify graded NDCG@10, Recall/MRR, out-of-pool ceiling, Gini/top-1%, bootstrap, randomization, Holm."""
