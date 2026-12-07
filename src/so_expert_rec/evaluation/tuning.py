@@ -52,6 +52,7 @@ from so_expert_rec.models.baselines import (
     score_b4_ppr,
     score_b5_fusion,
     score_b6_fusion,
+    score_b6_one_hop_with_text,
     score_b6_ppr_with_text,
     score_b6_text_sim,
 )
@@ -279,6 +280,7 @@ def evaluate_systems_on_batches(
         loaded_corpus_texts = load_question_bm25_texts(processed_dir, store)
 
     pool_sizes: list[int] = []
+    per_month_records: list[dict[str, Any]] = []
     total_q = 0
     covered_q = 0
     total_pos = 0
@@ -455,17 +457,27 @@ def evaluate_systems_on_batches(
                 assert _w_graph is not None
                 r_idx, r_scores, _ = _get_bm25_retrieval()
                 ts = time.perf_counter()
-                cached_b6_ppr = score_b6_ppr_with_text(
-                    pi_matrix=_pi,
-                    retrieved_q_indices=r_idx,
-                    retrieved_q_scores=r_scores,
-                    graph=_w_graph,
-                    pool_indices=_pool,
-                    gamma=config.retrieval.seed_gamma,
-                    damping=config.graph.damping,
-                    tol=config.graph.ppr_tol,
-                    max_iter=config.graph.ppr_max_iter,
-                )
+                if config.graph.one_hop_only:
+                    cached_b6_ppr = score_b6_one_hop_with_text(
+                        pi_matrix=_pi,
+                        retrieved_q_indices=r_idx,
+                        retrieved_q_scores=r_scores,
+                        graph=_w_graph,
+                        pool_indices=_pool,
+                        gamma=config.retrieval.seed_gamma,
+                    )
+                else:
+                    cached_b6_ppr = score_b6_ppr_with_text(
+                        pi_matrix=_pi,
+                        retrieved_q_indices=r_idx,
+                        retrieved_q_scores=r_scores,
+                        graph=_w_graph,
+                        pool_indices=_pool,
+                        gamma=config.retrieval.seed_gamma,
+                        damping=config.graph.damping,
+                        tol=config.graph.ppr_tol,
+                        max_iter=config.graph.ppr_max_iter,
+                    )
                 cached_b6_ppr_ms = (time.perf_counter() - ts) * 1000.0
             return cached_b6_ppr, cached_b6_ppr_ms
 
@@ -482,6 +494,7 @@ def evaluate_systems_on_batches(
                 cached_b6_txt_ms = (time.perf_counter() - ts) * 1000.0
             return cached_b6_txt, cached_b6_txt_ms
 
+        month_sys_summary: dict[str, dict[str, float]] = {}
         for sys_name in systems:
             if sys_name == "B0":
                 t0 = time.perf_counter()
@@ -602,6 +615,24 @@ def evaluate_systems_on_batches(
             per_sys_mrr10[sys_name].append(m_dict["mrr@10"])
             if k_top >= 5:
                 per_sys_top5_uids[sys_name].append(ranked_uids[:, :5])
+            month_sys_summary[sys_name] = {
+                "ndcg_at_10": float(m_dict["ndcg@10"].mean()) if m_dict["ndcg@10"].size else 0.0,
+                "recall_at_5": float(m_dict["recall@5"].mean()) if m_dict["recall@5"].size else 0.0,
+                "recall_at_10": float(m_dict["recall@10"].mean()) if m_dict["recall@10"].size else 0.0,
+                "mrr_at_10": float(m_dict["mrr@10"].mean()) if m_dict["mrr@10"].size else 0.0,
+                "batch_latency_ms": float(elapsed_ms),
+            }
+
+        per_month_records.append(
+            {
+                "month": batch.month,
+                "num_queries": int(diag.num_queries),
+                "pool_size": int(diag.pool_size),
+                "candidate_recall": float(diag.candidate_recall),
+                "cold_start_share": float(diag.cold_start_share),
+                "systems": month_sys_summary,
+            }
+        )
 
     results: dict[str, Any] = {
         "label_mode": label_mode,
@@ -614,6 +645,7 @@ def evaluate_systems_on_batches(
         },
         "systems": {},
         "per_query": {},
+        "per_month": per_month_records,
     }
 
     mean_pool_n = round(results["pool"]["mean_pool_size"])

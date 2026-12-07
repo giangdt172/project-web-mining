@@ -54,6 +54,12 @@ uv sync --all-extras
 6. `scripts/06_run_ablations_and_analyses.py` — Ablations, segment breakdowns, responded-vs-useful analysis, load concentration, and latency benchmarks.
 7. `scripts/07_visualize_graphs.py` — Visualize the cached heterogeneous transition graph (static PNG + interactive HTML). See [Graph Visualizations](#graph-visualizations).
 
+## Dataset Embeddings on Kaggle
+
+[`notebooks/08_kaggle_embed_dataset.ipynb`](notebooks/08_kaggle_embed_dataset.ipynb) creates MiniLM and BGE-small embeddings independently on Kaggle GPU. Upload `eval_queries.parquet` and `answer_tag_weights.npz` from the same processed dataset, set `INPUT_DIR`, and run the notebook. It exports date-sorted, L2-normalized float32 vectors, ID/date mappings, separate query vectors, model revisions, checksums, and resumable checkpoints.
+
+See [the preparation guide](docs/milestone_6_embedding_preparation.md) for input paths, Kaggle setup, outputs, and provenance limitations. Dense/hybrid pipeline integration is deferred until the real embedding artifacts are available.
+
 ## Graph Visualizations
 
 `scripts/07_visualize_graphs.py` reads the **already cached** monthly graph snapshots (built by `scripts/03_build_snapshots.py`) and renders them. It never rebuilds a graph, so run step 3 first for the month you want.

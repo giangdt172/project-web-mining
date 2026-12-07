@@ -168,6 +168,61 @@ def score_b6_ppr_with_text(
     return np.ascontiguousarray(x_full[pool_nodes, :].T, dtype=np.float64)
 
 
+def score_b6_one_hop_with_text(
+    pi_matrix: sparse.csr_matrix,
+    retrieved_q_indices: np.ndarray,
+    retrieved_q_scores: np.ndarray,
+    graph: HeterogeneousGraph,
+    pool_indices: np.ndarray,
+    gamma: float = 0.4,
+) -> np.ndarray:
+    """One-hop diagnostic counterpart of question-seeded PPR for the `one_hop_ppr` ablation.
+
+    Combines `(1 - gamma) * (Pi @ P_TQ @ P_QU) + gamma * (Q_seed @ P_QU)` with the same
+    mass-preserving zero-tag / zero-retrieval fallbacks as `build_restart_matrix_with_text_seeds`.
+    """
+    n_queries = pi_matrix.shape[0]
+    if n_queries == 0 or len(pool_indices) == 0:
+        return np.empty((n_queries, len(pool_indices)), dtype=np.float64)
+
+    gamma_f = float(gamma)
+    p_qu_pool = graph.p_question_to_user.tocsc()[:, pool_indices].tocsr()
+    tag_1hop = np.asarray((pi_matrix @ graph.p_tag_to_question @ p_qu_pool).toarray(), dtype=np.float64)
+
+    r_idx = np.asarray(retrieved_q_indices, dtype=np.int64)
+    r_sc = np.asarray(retrieved_q_scores, dtype=np.float64)
+    n_q = graph.num_questions
+
+    q_rows: list[int] = []
+    q_cols: list[int] = []
+    q_vals: list[float] = []
+    has_q = np.zeros(n_queries, dtype=bool)
+    for i in range(n_queries):
+        mask = (r_idx[i] >= 0) & (r_idx[i] < n_q) & (r_sc[i] > 0.0)
+        if np.any(mask) and gamma_f > 0.0:
+            vals = r_sc[i, mask]
+            total = float(vals.sum())
+            if total > 0.0:
+                has_q[i] = True
+                for col, v in zip(r_idx[i, mask], vals / total):
+                    q_rows.append(i)
+                    q_cols.append(int(col))
+                    q_vals.append(float(v))
+
+    q_seed_mat = sparse.csr_matrix(
+        (np.asarray(q_vals, dtype=np.float64), (q_rows, q_cols)),
+        shape=(n_queries, n_q),
+    )
+    q_1hop = np.asarray((q_seed_mat @ p_qu_pool).toarray(), dtype=np.float64)
+
+    tag_sums = np.asarray(pi_matrix.sum(axis=1)).ravel()
+    has_t = tag_sums > 0.0
+
+    t_scale = np.where(has_q, 1.0 - gamma_f, 1.0)[:, None]
+    q_scale = np.where(has_q, np.where(has_t, gamma_f, 1.0), 0.0)[:, None]
+    return np.ascontiguousarray(t_scale * tag_1hop + q_scale * q_1hop, dtype=np.float64)
+
+
 def score_b6_text_sim(
     retrieved_q_indices: np.ndarray,
     retrieved_q_scores: np.ndarray,
