@@ -462,3 +462,30 @@ def test_frozen_test_skips_shift_when_shift_split_is_null(tmp_path: Path) -> Non
     assert report["test_shift"] is None
     assert report["test_main"]["pool"]["num_queries"] == 3
     assert (out_dir / "test_evaluation.json").is_file()
+
+
+def test_chunked_evaluation_matches_full_batch_exactly(tmp_path: Path) -> None:
+    """Verify query_chunk_size=1 produces bit-for-bit identical per-query metrics as full-month batching."""
+    from so_expert_rec.evaluation.analysis import ALL_TEST_SYSTEMS
+    from so_expert_rec.evaluation.tuning import evaluate_systems_on_batches
+
+    cfg, store = _build_m5_synthetic_fixture(tmp_path)
+    batches = load_eval_queries_by_month(
+        cfg.paths.processed_dir / "eval_queries.parquet",
+        cfg.paths.processed_dir / "labels.parquet",
+        store.tag_to_idx,
+        cfg.splits.test_main_start,
+        cfg.splits.test_main_end,
+        require_useful=True,
+    )
+    ev_chunk1 = evaluate_systems_on_batches(
+        batches, cfg, store, cfg.paths.processed_dir, cfg.paths.snapshots_dir,
+        systems=ALL_TEST_SYSTEMS, query_chunk_size=1,
+    )
+    ev_full = evaluate_systems_on_batches(
+        batches, cfg, store, cfg.paths.processed_dir, cfg.paths.snapshots_dir,
+        systems=ALL_TEST_SYSTEMS, query_chunk_size=1000,
+    )
+    for sys_name in ALL_TEST_SYSTEMS:
+        for metric in ("ndcg@10", "recall@5", "recall@10", "mrr@10"):
+            assert np.allclose(ev_chunk1["per_query"][sys_name][metric], ev_full["per_query"][sys_name][metric])

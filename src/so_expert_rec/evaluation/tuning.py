@@ -45,10 +45,7 @@ from so_expert_rec.features.snapshot import (
 from so_expert_rec.graph.builder import HeterogeneousGraph
 from so_expert_rec.graph.ppr import build_per_tag_user_ppr_cache, compose_online_ppr
 from so_expert_rec.models.baselines import (
-    score_b0_recent_tag_activity,
     score_b1_reputation_proxy,
-    score_b2_decayed_activity,
-    score_b3_quality_expertise,
     score_b4_one_hop,
     score_b4_ppr,
     score_b5_fusion,
@@ -253,6 +250,7 @@ def evaluate_systems_on_batches(
     unweighted_graphs_by_month: dict[str, HeterogeneousGraph] | None = None,
     bm25_indices_by_month: dict[str, BM25SnapshotIndex] | None = None,
     question_bm25_texts: list[str] | None = None,
+    query_chunk_size: int = 256,
 ) -> dict[str, Any]:
     """Evaluate ranking systems (B0–B6 + diagnostics) over monthly batches on the shared candidate pool.
 
@@ -376,252 +374,305 @@ def evaluate_systems_on_batches(
             snap.expertise.tag_idf,
             uniform=config.graph.uniform_tag_weights,
         )
-        tie_keys = make_tie_break_keys(
-            batch.question_ids,
-            num_pool_users=len(pool_idx),
-            seed=config.fusion.tie_break_seed,
-        )
         k_top = min(10, len(pool_idx))
-        n_batch_q = max(1, len(batch.question_ids))
+        n_q_month = len(batch.question_ids)
+        n_batch_q = max(1, n_q_month)
+        chunk_sz = max(1, int(query_chunk_size))
 
-        # Memoize B3, B4w, BM25 retrieval, B6_ppr_text, and B6_text_sim within the month
-        cached_b3: np.ndarray | None = None
-        cached_b3_ms = 0.0
-        cached_b4w: np.ndarray | None = None
-        cached_b4w_ms = 0.0
-        cached_ret: tuple[np.ndarray, np.ndarray] | None = None
-        cached_ret_ms = 0.0
-        cached_b6_ppr: np.ndarray | None = None
-        cached_b6_ppr_ms = 0.0
-        cached_b6_txt: np.ndarray | None = None
-        cached_b6_txt_ms = 0.0
+        # Pre-build month-level sparse matrices once (tiny RAM) instead of per chunk
+        recent_mat_sub: sparse.csr_matrix | None = None
+        if "B0" in systems:
+            recent_mat = build_recent_tag_counts(
+                store, snap.snapshot_day, window_days=config.baselines.b0_window_days
+            )
+            recent_mat_sub = recent_mat.tocsc()[:, pool_idx].tocsr() if len(pool_idx) > 0 else None
 
-        def _get_b3(
-            _snap: MonthlySnapshot = snap,
-            _pi: sparse.csr_matrix = pi_mat,
-            _pool: np.ndarray = pool_idx,
-        ) -> tuple[np.ndarray, float]:
-            nonlocal cached_b3, cached_b3_ms
-            if cached_b3 is None:
-                ts = time.perf_counter()
-                exp_mat = (
-                    _snap.expertise.e_sum
-                    if config.quality.expertise_variant == "E_sum"
-                    else _snap.expertise.e_prod
+        n_tau_sub: sparse.csr_matrix | None = None
+        if "B2" in systems:
+            if config.baselines.b2_tau_days == config.quality.tau_days:
+                n_tau_mat = snap.expertise.n_tau
+            else:
+                n_tau_mat = build_decayed_activity_matrix(
+                    store,
+                    snap.snapshot_day,
+                    month_start_ts(batch.month),
+                    tau_days=config.baselines.b2_tau_days,
                 )
-                cached_b3 = score_b3_quality_expertise(_pi, exp_mat, _pool)
-                cached_b3_ms = (time.perf_counter() - ts) * 1000.0
-            return cached_b3, cached_b3_ms
+            n_tau_sub = n_tau_mat.tocsc()[:, pool_idx].tocsr() if len(pool_idx) > 0 else None
 
-        def _get_b4w(
-            _w_graph: HeterogeneousGraph | None = w_graph,
-            _pi: sparse.csr_matrix = pi_mat,
-            _pool: np.ndarray = pool_idx,
-        ) -> tuple[np.ndarray, float]:
-            nonlocal cached_b4w, cached_b4w_ms
-            if cached_b4w is None:
-                assert _w_graph is not None
-                ts = time.perf_counter()
-                if config.graph.one_hop_only:
-                    cached_b4w = score_b4_one_hop(_pi, _w_graph, _pool)
-                else:
-                    cached_b4w = score_b4_ppr(
-                        pi_matrix=_pi,
-                        graph=_w_graph,
-                        pool_indices=_pool,
-                        damping=config.graph.damping,
+        exp_mat_sub: sparse.csr_matrix | None = None
+        if any(s in ("B3", "B5", "B6") for s in systems):
+            exp_mat = (
+                snap.expertise.e_sum
+                if config.quality.expertise_variant == "E_sum"
+                else snap.expertise.e_prod
+            )
+            exp_mat_sub = exp_mat.tocsc()[:, pool_idx].tocsr() if len(pool_idx) > 0 else None
+
+        # Accumulate chunked per-system outputs across the month so dense matrices never exceed (chunk_sz x |pool|)
+        m_ndcg10: dict[str, list[np.ndarray]] = {s: [] for s in systems}
+        m_rec5: dict[str, list[np.ndarray]] = {s: [] for s in systems}
+        m_rec10: dict[str, list[np.ndarray]] = {s: [] for s in systems}
+        m_mrr10: dict[str, list[np.ndarray]] = {s: [] for s in systems}
+        m_top5: dict[str, list[np.ndarray]] = {s: [] for s in systems}
+        m_elapsed_ms: dict[str, float] = {s: 0.0 for s in systems}
+
+        for c_start in range(0, n_q_month, chunk_sz):
+            c_end = min(c_start + chunk_sz, n_q_month)
+            c_qids = batch.question_ids[c_start:c_end]
+            c_pi = pi_mat[c_start:c_end]
+            c_asker_pos = asker_pos[c_start:c_end]
+            c_gt = gt_list[c_start:c_end]
+            c_bm25_texts = batch.bm25_texts[c_start:c_end]
+            c_n = len(c_qids)
+            c_tie_keys = make_tie_break_keys(
+                c_qids,
+                num_pool_users=len(pool_idx),
+                seed=config.fusion.tie_break_seed,
+            )
+
+            # Memoize B3, B4w, BM25 retrieval, B6_ppr_text, and B6_text_sim per chunk
+            cached_b3: np.ndarray | None = None
+            cached_b3_ms = 0.0
+            cached_b4w: np.ndarray | None = None
+            cached_b4w_ms = 0.0
+            cached_ret: tuple[np.ndarray, np.ndarray] | None = None
+            cached_ret_ms = 0.0
+            cached_b6_ppr: np.ndarray | None = None
+            cached_b6_ppr_ms = 0.0
+            cached_b6_txt: np.ndarray | None = None
+            cached_b6_txt_ms = 0.0
+
+            def _get_b3(
+                _pi: sparse.csr_matrix = c_pi,
+                _sub: sparse.csr_matrix | None = exp_mat_sub,
+                _c_n: int = c_n,
+            ) -> tuple[np.ndarray, float]:
+                nonlocal cached_b3, cached_b3_ms
+                if cached_b3 is None:
+                    ts = time.perf_counter()
+                    if _sub is None:
+                        cached_b3 = np.empty((_c_n, 0), dtype=np.float64)
+                    else:
+                        cached_b3 = np.asarray((_pi @ _sub).toarray(), dtype=np.float64)
+                    cached_b3_ms = (time.perf_counter() - ts) * 1000.0
+                return cached_b3, cached_b3_ms
+
+            def _get_b4w(
+                _w_graph: HeterogeneousGraph | None = w_graph,
+                _pi: sparse.csr_matrix = c_pi,
+                _pool: np.ndarray = pool_idx,
+            ) -> tuple[np.ndarray, float]:
+                nonlocal cached_b4w, cached_b4w_ms
+                if cached_b4w is None:
+                    assert _w_graph is not None
+                    ts = time.perf_counter()
+                    if config.graph.one_hop_only:
+                        cached_b4w = score_b4_one_hop(_pi, _w_graph, _pool)
+                    else:
+                        cached_b4w = score_b4_ppr(
+                            pi_matrix=_pi,
+                            graph=_w_graph,
+                            pool_indices=_pool,
+                            damping=config.graph.damping,
+                            tol=config.graph.ppr_tol,
+                            max_iter=config.graph.ppr_max_iter,
+                        )
+                    cached_b4w_ms = (time.perf_counter() - ts) * 1000.0
+                return cached_b4w, cached_b4w_ms
+
+            def _get_bm25_retrieval(
+                _bm25: BM25SnapshotIndex | None = bm25_idx,
+                _texts: list[str] = c_bm25_texts,
+            ) -> tuple[np.ndarray, np.ndarray, float]:
+                nonlocal cached_ret, cached_ret_ms
+                if cached_ret is None:
+                    assert _bm25 is not None
+                    ts = time.perf_counter()
+                    cached_ret = retrieve_bm25_batch(_bm25, _texts, top_k=config.retrieval.top_k)
+                    cached_ret_ms = (time.perf_counter() - ts) * 1000.0
+                return cached_ret[0], cached_ret[1], cached_ret_ms
+
+            def _get_b6_ppr_text(
+                _w_graph: HeterogeneousGraph | None = w_graph,
+                _pi: sparse.csr_matrix = c_pi,
+                _pool: np.ndarray = pool_idx,
+            ) -> tuple[np.ndarray, float]:
+                nonlocal cached_b6_ppr, cached_b6_ppr_ms
+                if cached_b6_ppr is None:
+                    assert _w_graph is not None
+                    r_idx, r_scores, _ = _get_bm25_retrieval()
+                    ts = time.perf_counter()
+                    if config.graph.one_hop_only:
+                        cached_b6_ppr = score_b6_one_hop_with_text(
+                            pi_matrix=_pi,
+                            retrieved_q_indices=r_idx,
+                            retrieved_q_scores=r_scores,
+                            graph=_w_graph,
+                            pool_indices=_pool,
+                            gamma=config.retrieval.seed_gamma,
+                        )
+                    else:
+                        cached_b6_ppr = score_b6_ppr_with_text(
+                            pi_matrix=_pi,
+                            retrieved_q_indices=r_idx,
+                            retrieved_q_scores=r_scores,
+                            graph=_w_graph,
+                            pool_indices=_pool,
+                            gamma=config.retrieval.seed_gamma,
+                            damping=config.graph.damping,
+                            tol=config.graph.ppr_tol,
+                            max_iter=config.graph.ppr_max_iter,
+                        )
+                    cached_b6_ppr_ms = (time.perf_counter() - ts) * 1000.0
+                return cached_b6_ppr, cached_b6_ppr_ms
+
+            def _get_b6_text_sim(
+                _qu: sparse.csr_matrix | None = qu_qtau,
+                _pool: np.ndarray = pool_idx,
+            ) -> tuple[np.ndarray, float]:
+                nonlocal cached_b6_txt, cached_b6_txt_ms
+                if cached_b6_txt is None:
+                    assert _qu is not None
+                    r_idx, r_scores, _ = _get_bm25_retrieval()
+                    ts = time.perf_counter()
+                    cached_b6_txt = score_b6_text_sim(r_idx, r_scores, _qu, _pool)
+                    cached_b6_txt_ms = (time.perf_counter() - ts) * 1000.0
+                return cached_b6_txt, cached_b6_txt_ms
+
+            for sys_name in systems:
+                if sys_name == "B0":
+                    t0 = time.perf_counter()
+                    raw_scores = (
+                        np.asarray((c_pi @ recent_mat_sub).toarray(), dtype=np.float64)
+                        if recent_mat_sub is not None
+                        else np.empty((c_n, 0), dtype=np.float64)
+                    )
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                elif sys_name == "B1":
+                    t0 = time.perf_counter()
+                    raw_scores = score_b1_reputation_proxy(snap.user_reputation_proxy, c_n, pool_idx)
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                elif sys_name == "B2":
+                    t0 = time.perf_counter()
+                    raw_scores = (
+                        np.asarray((c_pi @ n_tau_sub).toarray(), dtype=np.float64)
+                        if n_tau_sub is not None
+                        else np.empty((c_n, 0), dtype=np.float64)
+                    )
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                elif sys_name == "B3":
+                    raw_scores, score_ms = _get_b3()
+                    t_rank = time.perf_counter()
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = score_ms + (time.perf_counter() - t_rank) * 1000.0
+                elif sys_name == "B4":
+                    assert u_graph is not None
+                    t0 = time.perf_counter()
+                    raw_scores = score_b4_ppr(
+                        pi_matrix=c_pi,
+                        graph=u_graph,
+                        pool_indices=pool_idx,
+                        damping=b4_d,
                         tol=config.graph.ppr_tol,
                         max_iter=config.graph.ppr_max_iter,
                     )
-                cached_b4w_ms = (time.perf_counter() - ts) * 1000.0
-            return cached_b4w, cached_b4w_ms
-
-        def _get_bm25_retrieval(
-            _bm25: BM25SnapshotIndex | None = bm25_idx,
-            _texts: list[str] = batch.bm25_texts,
-        ) -> tuple[np.ndarray, np.ndarray, float]:
-            nonlocal cached_ret, cached_ret_ms
-            if cached_ret is None:
-                assert _bm25 is not None
-                ts = time.perf_counter()
-                cached_ret = retrieve_bm25_batch(_bm25, _texts, top_k=config.retrieval.top_k)
-                cached_ret_ms = (time.perf_counter() - ts) * 1000.0
-            return cached_ret[0], cached_ret[1], cached_ret_ms
-
-        def _get_b6_ppr_text(
-            _w_graph: HeterogeneousGraph | None = w_graph,
-            _pi: sparse.csr_matrix = pi_mat,
-            _pool: np.ndarray = pool_idx,
-        ) -> tuple[np.ndarray, float]:
-            nonlocal cached_b6_ppr, cached_b6_ppr_ms
-            if cached_b6_ppr is None:
-                assert _w_graph is not None
-                r_idx, r_scores, _ = _get_bm25_retrieval()
-                ts = time.perf_counter()
-                if config.graph.one_hop_only:
-                    cached_b6_ppr = score_b6_one_hop_with_text(
-                        pi_matrix=_pi,
-                        retrieved_q_indices=r_idx,
-                        retrieved_q_scores=r_scores,
-                        graph=_w_graph,
-                        pool_indices=_pool,
-                        gamma=config.retrieval.seed_gamma,
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                elif sys_name == "B4w":
+                    raw_scores, score_ms = _get_b4w()
+                    t_rank = time.perf_counter()
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = score_ms + (time.perf_counter() - t_rank) * 1000.0
+                elif sys_name == "B4w_1hop":
+                    assert w_graph is not None
+                    t0 = time.perf_counter()
+                    raw_scores = score_b4_one_hop(c_pi, w_graph, pool_idx)
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                elif sys_name == "B5":
+                    b3_s, b3_ms = _get_b3()
+                    b4w_s, b4w_ms = _get_b4w()
+                    t_fuse = time.perf_counter()
+                    raw_scores = score_b5_fusion(
+                        b3_scores=b3_s,
+                        b4w_scores=b4w_s,
+                        method=b5_method,
+                        weights=b5_weights,
+                        rrf_k=config.retrieval.rrf_k,
+                        tie_break_keys=c_tie_keys,
                     )
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = b3_ms + b4w_ms + (time.perf_counter() - t_fuse) * 1000.0
+                elif sys_name == "B6_ppr_text":
+                    _, _, ret_ms = _get_bm25_retrieval()
+                    raw_scores, ppr_ms = _get_b6_ppr_text()
+                    t_rank = time.perf_counter()
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = ret_ms + ppr_ms + (time.perf_counter() - t_rank) * 1000.0
+                elif sys_name == "B6_text_sim":
+                    _, _, ret_ms = _get_bm25_retrieval()
+                    raw_scores, txt_ms = _get_b6_text_sim()
+                    t_rank = time.perf_counter()
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = ret_ms + txt_ms + (time.perf_counter() - t_rank) * 1000.0
+                elif sys_name == "B6":
+                    b3_s, b3_ms = _get_b3()
+                    _, _, ret_ms = _get_bm25_retrieval()
+                    ppr_s, ppr_ms = _get_b6_ppr_text()
+                    txt_s, txt_ms = _get_b6_text_sim()
+                    t_fuse = time.perf_counter()
+                    raw_scores = score_b6_fusion(
+                        b3_scores=b3_s,
+                        ppr_text_scores=ppr_s,
+                        text_sim_scores=txt_s,
+                        method=config.fusion.method,
+                        weights=config.fusion.weights,
+                        rrf_k=config.retrieval.rrf_k,
+                        tie_break_keys=c_tie_keys,
+                    )
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = b3_ms + ret_ms + ppr_ms + txt_ms + (time.perf_counter() - t_fuse) * 1000.0
                 else:
-                    cached_b6_ppr = score_b6_ppr_with_text(
-                        pi_matrix=_pi,
-                        retrieved_q_indices=r_idx,
-                        retrieved_q_scores=r_scores,
-                        graph=_w_graph,
-                        pool_indices=_pool,
-                        gamma=config.retrieval.seed_gamma,
-                        damping=config.graph.damping,
-                        tol=config.graph.ppr_tol,
-                        max_iter=config.graph.ppr_max_iter,
-                    )
-                cached_b6_ppr_ms = (time.perf_counter() - ts) * 1000.0
-            return cached_b6_ppr, cached_b6_ppr_ms
+                    raise ValueError(f"Unsupported system: {sys_name!r}")
 
-        def _get_b6_text_sim(
-            _qu: sparse.csr_matrix | None = qu_qtau,
-            _pool: np.ndarray = pool_idx,
-        ) -> tuple[np.ndarray, float]:
-            nonlocal cached_b6_txt, cached_b6_txt_ms
-            if cached_b6_txt is None:
-                assert _qu is not None
-                r_idx, r_scores, _ = _get_bm25_retrieval()
-                ts = time.perf_counter()
-                cached_b6_txt = score_b6_text_sim(r_idx, r_scores, _qu, _pool)
-                cached_b6_txt_ms = (time.perf_counter() - ts) * 1000.0
-            return cached_b6_txt, cached_b6_txt_ms
+                m_elapsed_ms[sys_name] += elapsed_ms
+                ranked_uids = (
+                    pool_uids[ranked_pos]
+                    if k_top > 0
+                    else np.empty((c_n, 0), dtype=np.int64)
+                )
+                m_dict = evaluate_ranked_user_ids(ranked_uids, c_gt, k_ndcg=10, k_recall=(5, 10), k_mrr=10)
+                m_ndcg10[sys_name].append(m_dict["ndcg@10"])
+                m_rec5[sys_name].append(m_dict["recall@5"])
+                m_rec10[sys_name].append(m_dict["recall@10"])
+                m_mrr10[sys_name].append(m_dict["mrr@10"])
+                if k_top >= 5:
+                    m_top5[sys_name].append(ranked_uids[:, :5])
 
         month_sys_summary: dict[str, dict[str, float]] = {}
         for sys_name in systems:
-            if sys_name == "B0":
-                t0 = time.perf_counter()
-                recent_mat = build_recent_tag_counts(
-                    store, snap.snapshot_day, window_days=config.baselines.b0_window_days
-                )
-                raw_scores = score_b0_recent_tag_activity(pi_mat, recent_mat, pool_idx)
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            elif sys_name == "B1":
-                t0 = time.perf_counter()
-                raw_scores = score_b1_reputation_proxy(
-                    snap.user_reputation_proxy, len(batch.question_ids), pool_idx
-                )
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            elif sys_name == "B2":
-                t0 = time.perf_counter()
-                if config.baselines.b2_tau_days == config.quality.tau_days:
-                    n_tau_mat = snap.expertise.n_tau
-                else:
-                    n_tau_mat = build_decayed_activity_matrix(
-                        store,
-                        snap.snapshot_day,
-                        month_start_ts(batch.month),
-                        tau_days=config.baselines.b2_tau_days,
-                    )
-                raw_scores = score_b2_decayed_activity(pi_mat, n_tau_mat, pool_idx)
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            elif sys_name == "B3":
-                raw_scores, score_ms = _get_b3()
-                t_rank = time.perf_counter()
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = score_ms + (time.perf_counter() - t_rank) * 1000.0
-            elif sys_name == "B4":
-                assert u_graph is not None
-                t0 = time.perf_counter()
-                raw_scores = score_b4_ppr(
-                    pi_matrix=pi_mat,
-                    graph=u_graph,
-                    pool_indices=pool_idx,
-                    damping=b4_d,
-                    tol=config.graph.ppr_tol,
-                    max_iter=config.graph.ppr_max_iter,
-                )
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            elif sys_name == "B4w":
-                raw_scores, score_ms = _get_b4w()
-                t_rank = time.perf_counter()
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = score_ms + (time.perf_counter() - t_rank) * 1000.0
-            elif sys_name == "B4w_1hop":
-                assert w_graph is not None
-                t0 = time.perf_counter()
-                raw_scores = score_b4_one_hop(pi_mat, w_graph, pool_idx)
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            elif sys_name == "B5":
-                b3_s, b3_ms = _get_b3()
-                b4w_s, b4w_ms = _get_b4w()
-                t_fuse = time.perf_counter()
-                raw_scores = score_b5_fusion(
-                    b3_scores=b3_s,
-                    b4w_scores=b4w_s,
-                    method=b5_method,
-                    weights=b5_weights,
-                    rrf_k=config.retrieval.rrf_k,
-                    tie_break_keys=tie_keys,
-                )
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = b3_ms + b4w_ms + (time.perf_counter() - t_fuse) * 1000.0
-            elif sys_name == "B6_ppr_text":
-                _, _, ret_ms = _get_bm25_retrieval()
-                raw_scores, ppr_ms = _get_b6_ppr_text()
-                t_rank = time.perf_counter()
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = ret_ms + ppr_ms + (time.perf_counter() - t_rank) * 1000.0
-            elif sys_name == "B6_text_sim":
-                _, _, ret_ms = _get_bm25_retrieval()
-                raw_scores, txt_ms = _get_b6_text_sim()
-                t_rank = time.perf_counter()
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = ret_ms + txt_ms + (time.perf_counter() - t_rank) * 1000.0
-            elif sys_name == "B6":
-                b3_s, b3_ms = _get_b3()
-                _, _, ret_ms = _get_bm25_retrieval()
-                ppr_s, ppr_ms = _get_b6_ppr_text()
-                txt_s, txt_ms = _get_b6_text_sim()
-                t_fuse = time.perf_counter()
-                raw_scores = score_b6_fusion(
-                    b3_scores=b3_s,
-                    ppr_text_scores=ppr_s,
-                    text_sim_scores=txt_s,
-                    method=config.fusion.method,
-                    weights=config.fusion.weights,
-                    rrf_k=config.retrieval.rrf_k,
-                    tie_break_keys=tie_keys,
-                )
-                ranked_pos = rank_candidates_with_tie_break(raw_scores, asker_pos, tie_keys, top_k=k_top)
-                elapsed_ms = b3_ms + ret_ms + ppr_ms + txt_ms + (time.perf_counter() - t_fuse) * 1000.0
-            else:
-                raise ValueError(f"Unsupported system: {sys_name!r}")
-
-            per_sys_batch_lat_ms[sys_name].append(elapsed_ms)
-            per_sys_query_lat_ms[sys_name].append(elapsed_ms / n_batch_q)
-
-            ranked_uids = (
-                pool_uids[ranked_pos]
-                if k_top > 0
-                else np.empty((len(batch.question_ids), 0), dtype=np.int64)
-            )
-            m_dict = evaluate_ranked_user_ids(ranked_uids, gt_list, k_ndcg=10, k_recall=(5, 10), k_mrr=10)
-            per_sys_ndcg10[sys_name].append(m_dict["ndcg@10"])
-            per_sys_rec5[sys_name].append(m_dict["recall@5"])
-            per_sys_rec10[sys_name].append(m_dict["recall@10"])
-            per_sys_mrr10[sys_name].append(m_dict["mrr@10"])
-            if k_top >= 5:
-                per_sys_top5_uids[sys_name].append(ranked_uids[:, :5])
+            ndcg_m = np.concatenate(m_ndcg10[sys_name]) if m_ndcg10[sys_name] else np.empty(0)
+            rec5_m = np.concatenate(m_rec5[sys_name]) if m_rec5[sys_name] else np.empty(0)
+            rec10_m = np.concatenate(m_rec10[sys_name]) if m_rec10[sys_name] else np.empty(0)
+            mrr10_m = np.concatenate(m_mrr10[sys_name]) if m_mrr10[sys_name] else np.empty(0)
+            per_sys_batch_lat_ms[sys_name].append(m_elapsed_ms[sys_name])
+            per_sys_query_lat_ms[sys_name].append(m_elapsed_ms[sys_name] / n_batch_q)
+            per_sys_ndcg10[sys_name].append(ndcg_m)
+            per_sys_rec5[sys_name].append(rec5_m)
+            per_sys_rec10[sys_name].append(rec10_m)
+            per_sys_mrr10[sys_name].append(mrr10_m)
+            if m_top5[sys_name]:
+                per_sys_top5_uids[sys_name].append(np.vstack(m_top5[sys_name]))
             month_sys_summary[sys_name] = {
-                "ndcg_at_10": float(m_dict["ndcg@10"].mean()) if m_dict["ndcg@10"].size else 0.0,
-                "recall_at_5": float(m_dict["recall@5"].mean()) if m_dict["recall@5"].size else 0.0,
-                "recall_at_10": float(m_dict["recall@10"].mean()) if m_dict["recall@10"].size else 0.0,
-                "mrr_at_10": float(m_dict["mrr@10"].mean()) if m_dict["mrr@10"].size else 0.0,
-                "batch_latency_ms": float(elapsed_ms),
+                "ndcg_at_10": float(ndcg_m.mean()) if ndcg_m.size else 0.0,
+                "recall_at_5": float(rec5_m.mean()) if rec5_m.size else 0.0,
+                "recall_at_10": float(rec10_m.mean()) if rec10_m.size else 0.0,
+                "mrr_at_10": float(mrr10_m.mean()) if mrr10_m.size else 0.0,
+                "batch_latency_ms": float(m_elapsed_ms[sys_name]),
             }
 
         per_month_records.append(
@@ -772,7 +823,11 @@ def run_staged_tuning(
     default_per_q = default_eval["per_query"]["B3"]["ndcg@10"]
     default_ndcg = default_eval["systems"]["B3"]["ndcg_at_10"]
 
-    for eps, beta, tau, m_val in itertools.product(eps_vals, beta_vals, tau_vals, m_vals):
+    stage1_combos = list(itertools.product(eps_vals, beta_vals, tau_vals, m_vals))
+    total_s1 = len(stage1_combos) * len(var_vals)
+    done_s1 = 0
+    print(f"      Stage 0 done (W={chosen_w}d). Running Stage 1 ({total_s1} trials)...", flush=True)
+    for eps, beta, tau, m_val in stage1_combos:
         q_cfg = replace(cfg.quality, epsilon=eps, beta=beta, tau_days=tau, smoothing_m=m_val)
         cand_base = replace(cfg, quality=q_cfg)
         for variant in var_vals:
@@ -786,6 +841,9 @@ def run_staged_tuning(
                 systems=("B3",),
                 use_snapshot_cache=True,
             )
+            done_s1 += 1
+            if done_s1 % 24 == 0 or done_s1 == total_s1:
+                print(f"      Stage 1 progress: {done_s1}/{total_s1} (best NDCG@10={max(best_ndcg, 0.0):.4f})", flush=True)
             ndcg = float(ev["systems"]["B3"]["ndcg_at_10"])
             stage1_trials.append(
                 {
@@ -1175,8 +1233,23 @@ def run_milestone3_tuning(
     cfg = replace(cfg, baselines=replace(cfg.baselines, b4_damping=chosen_b4_d))
 
     # --- Stage 2c: Tune B5 fusion (RRF vs Linear lambda grid on B3 + B4w) ---
-    # Precompute B3 and B4w raw + normalized scores per val_tune month once for fast fusion sweep
-    month_cache: list[dict[str, Any]] = []
+    # Stream in 256-query chunks so dense (chunk x |pool|) arrays stay tiny even on full SO.
+    n_steps = max(2, round(1.0 / lin_step))
+    b5_lin_weights: list[tuple[float, float]] = []
+    for step_i in range(1, n_steps):
+        w_ppr = round(step_i * lin_step, 4)
+        w_exp = round(1.0 - w_ppr, 4)
+        if w_exp > 0.0 and w_ppr > 0.0:
+            b5_lin_weights.append((w_exp, w_ppr))
+
+    rrf_ndcg_chunks: list[np.ndarray] = []
+    rrf_rec10_chunks: list[np.ndarray] = []
+    rrf_mrr10_chunks: list[np.ndarray] = []
+    lin_ndcg_chunks: dict[tuple[float, float], list[np.ndarray]] = {w: [] for w in b5_lin_weights}
+    lin_rec10_chunks: dict[tuple[float, float], list[np.ndarray]] = {w: [] for w in b5_lin_weights}
+    lin_mrr10_chunks: dict[tuple[float, float], list[np.ndarray]] = {w: [] for w in b5_lin_weights}
+
+    chunk_sz = 256
     for batch in val_tune_batches:
         snap = build_or_load_snapshot(
             month=batch.month,
@@ -1212,65 +1285,66 @@ def run_milestone3_tuning(
             snap.expertise.tag_idf,
             uniform=cfg.graph.uniform_tag_weights,
         )
-        tie_keys = make_tie_break_keys(
-            batch.question_ids,
-            num_pool_users=len(pool_idx),
-            seed=cfg.fusion.tie_break_seed,
-        )
         exp_mat = snap.expertise.e_sum if cfg.quality.expertise_variant == "E_sum" else snap.expertise.e_prod
-        b3_raw = score_b3_quality_expertise(pi_mat, exp_mat, pool_idx)
-        b4w_raw = score_b4_ppr(
-            pi_matrix=pi_mat,
-            graph=w_graph,
-            pool_indices=pool_idx,
-            damping=cfg.graph.damping,
-            tol=cfg.graph.ppr_tol,
-            max_iter=cfg.graph.ppr_max_iter,
-        )
-        month_cache.append(
-            {
-                "gt": batch.useful_ground_truth,
-                "pool_uids": pool_uids,
-                "asker_pos": asker_pos,
-                "tie_keys": tie_keys,
-                "b3_raw": b3_raw.astype(np.float32, copy=False),
-                "b4w_raw": b4w_raw.astype(np.float32, copy=False),
-                "b3_norm": normalize_component_scores(b3_raw).astype(np.float32, copy=False),
-                "b4w_norm": normalize_component_scores(b4w_raw).astype(np.float32, copy=False),
-            }
-        )
+        exp_sub = exp_mat.tocsc()[:, pool_idx].tocsr() if len(pool_idx) > 0 else None
+        k_top = min(10, len(pool_uids))
 
-    def _eval_fusion_scores(score_fn) -> tuple[float, float, float, np.ndarray]:
-        ndcg_all: list[np.ndarray] = []
-        rec10_all: list[np.ndarray] = []
-        mrr10_all: list[np.ndarray] = []
-        for mc in month_cache:
-            fused = score_fn(mc)
-            k_top = min(10, len(mc["pool_uids"]))
-            ranked_pos = rank_candidates_with_tie_break(fused, mc["asker_pos"], mc["tie_keys"], top_k=k_top)
-            ranked_uids = (
-                mc["pool_uids"][ranked_pos] if k_top > 0 else np.empty((len(mc["gt"]), 0), dtype=np.int64)
+        for c_start in range(0, len(batch.question_ids), chunk_sz):
+            c_end = min(c_start + chunk_sz, len(batch.question_ids))
+            c_qids = batch.question_ids[c_start:c_end]
+            c_pi = pi_mat[c_start:c_end]
+            c_asker = asker_pos[c_start:c_end]
+            c_gt = batch.useful_ground_truth[c_start:c_end]
+            c_tie = make_tie_break_keys(c_qids, num_pool_users=len(pool_idx), seed=cfg.fusion.tie_break_seed)
+
+            c_b3_raw = (
+                np.asarray((c_pi @ exp_sub).toarray(), dtype=np.float64)
+                if exp_sub is not None
+                else np.empty((len(c_qids), 0), dtype=np.float64)
             )
-            m = evaluate_ranked_user_ids(ranked_uids, mc["gt"], k_ndcg=10, k_recall=(5, 10), k_mrr=10)
-            ndcg_all.append(m["ndcg@10"])
-            rec10_all.append(m["recall@10"])
-            mrr10_all.append(m["mrr@10"])
-        per_q = np.concatenate(ndcg_all) if ndcg_all else np.empty(0)
-        return (
-            float(per_q.mean()) if per_q.size else 0.0,
-            float(np.concatenate(rec10_all).mean()) if rec10_all else 0.0,
-            float(np.concatenate(mrr10_all).mean()) if mrr10_all else 0.0,
-            per_q,
-        )
+            c_b4w_raw = score_b4_ppr(
+                pi_matrix=c_pi,
+                graph=w_graph,
+                pool_indices=pool_idx,
+                damping=cfg.graph.damping,
+                tol=cfg.graph.ppr_tol,
+                max_iter=cfg.graph.ppr_max_iter,
+            )
+            c_b3_norm = normalize_component_scores(c_b3_raw).astype(np.float32, copy=False)
+            c_b4w_norm = normalize_component_scores(c_b4w_raw).astype(np.float32, copy=False)
 
-    # RRF (parameter-free parsimony baseline for fusion)
-    rrf_ndcg, rrf_rec10, rrf_mrr10, rrf_per_q = _eval_fusion_scores(
-        lambda mc: fuse_rrf(
-            {"expertise": mc["b3_raw"], "ppr": mc["b4w_raw"]},
-            rrf_k=cfg.retrieval.rrf_k,
-            tie_break_keys=mc["tie_keys"],
-        )
-    )
+            # RRF trial on this chunk
+            rrf_s = fuse_rrf(
+                {"expertise": c_b3_raw, "ppr": c_b4w_raw},
+                rrf_k=cfg.retrieval.rrf_k,
+                tie_break_keys=c_tie,
+            )
+            r_pos = rank_candidates_with_tie_break(rrf_s, c_asker, c_tie, top_k=k_top)
+            r_uids = pool_uids[r_pos] if k_top > 0 else np.empty((len(c_gt), 0), dtype=np.int64)
+            rm = evaluate_ranked_user_ids(r_uids, c_gt, k_ndcg=10, k_recall=(5, 10), k_mrr=10)
+            rrf_ndcg_chunks.append(rm["ndcg@10"])
+            rrf_rec10_chunks.append(rm["recall@10"])
+            rrf_mrr10_chunks.append(rm["mrr@10"])
+            del c_b3_raw, c_b4w_raw, rrf_s
+
+            # Linear trials on this chunk
+            for w_exp, w_ppr in b5_lin_weights:
+                lin_s = fuse_linear(
+                    {"expertise": c_b3_norm, "ppr": c_b4w_norm},
+                    {"expertise": w_exp, "ppr": w_ppr},
+                )
+                l_pos = rank_candidates_with_tie_break(lin_s, c_asker, c_tie, top_k=k_top)
+                l_uids = pool_uids[l_pos] if k_top > 0 else np.empty((len(c_gt), 0), dtype=np.int64)
+                lm = evaluate_ranked_user_ids(l_uids, c_gt, k_ndcg=10, k_recall=(5, 10), k_mrr=10)
+                lin_ndcg_chunks[(w_exp, w_ppr)].append(lm["ndcg@10"])
+                lin_rec10_chunks[(w_exp, w_ppr)].append(lm["recall@10"])
+                lin_mrr10_chunks[(w_exp, w_ppr)].append(lm["mrr@10"])
+
+    rrf_per_q = np.concatenate(rrf_ndcg_chunks) if rrf_ndcg_chunks else np.empty(0, dtype=np.float64)
+    rrf_ndcg = float(rrf_per_q.mean()) if rrf_per_q.size else 0.0
+    rrf_rec10 = float(np.concatenate(rrf_rec10_chunks).mean()) if rrf_rec10_chunks else 0.0
+    rrf_mrr10 = float(np.concatenate(rrf_mrr10_chunks).mean()) if rrf_mrr10_chunks else 0.0
+
     fusion_trials: list[dict[str, Any]] = [
         {
             "method": "rrf",
@@ -1281,23 +1355,15 @@ def run_milestone3_tuning(
         }
     ]
 
-    # Linear grid on simplex: lambda_ppr in [0.1, 0.2, ..., 0.9]
-    n_steps = max(2, round(1.0 / lin_step))
     best_lin_ndcg = -1.0
     best_lin_weights = {"expertise": 0.5, "ppr": 0.5, "text_sim": 0.0}
     best_lin_per_q = np.empty(0, dtype=np.float64)
 
-    for step_i in range(1, n_steps):
-        w_ppr = round(step_i * lin_step, 4)
-        w_exp = round(1.0 - w_ppr, 4)
-        if w_exp <= 0.0 or w_ppr <= 0.0:
-            continue
-        ndcg, rec10, mrr10, per_q = _eval_fusion_scores(
-            lambda mc, we=w_exp, wp=w_ppr: fuse_linear(
-                {"expertise": mc["b3_norm"], "ppr": mc["b4w_norm"]},
-                {"expertise": we, "ppr": wp},
-            )
-        )
+    for w_exp, w_ppr in b5_lin_weights:
+        per_q = np.concatenate(lin_ndcg_chunks[(w_exp, w_ppr)]) if lin_ndcg_chunks[(w_exp, w_ppr)] else np.empty(0)
+        ndcg = float(per_q.mean()) if per_q.size else 0.0
+        rec10 = float(np.concatenate(lin_rec10_chunks[(w_exp, w_ppr)]).mean()) if lin_rec10_chunks[(w_exp, w_ppr)] else 0.0
+        mrr10 = float(np.concatenate(lin_mrr10_chunks[(w_exp, w_ppr)]).mean()) if lin_mrr10_chunks[(w_exp, w_ppr)] else 0.0
         fusion_trials.append(
             {
                 "method": "linear",
@@ -1382,6 +1448,7 @@ def benchmark_online_ppr_latency(
     store: PrecomputedStore,
     processed_dir: Path,
     snapshots_dir: Path,
+    max_queries: int = 256,
 ) -> dict[str, Any]:
     """Measure demo/online per-query latency using cached per-tag PPR vectors (Sections 5.2, 9.3).
 
@@ -1410,8 +1477,9 @@ def benchmark_online_ppr_latency(
         snapshot_day=snap.snapshot_day,
         activity_window_days=config.candidates.activity_window_days,
     )
+    n_queries = min(batch.query_tag_matrix.shape[0], int(max_queries))
     pi_mat = build_query_tag_weights(
-        batch.query_tag_matrix,
+        batch.query_tag_matrix[:n_queries],
         snap.expertise.tag_idf,
         uniform=config.graph.uniform_tag_weights,
     )
@@ -1699,8 +1767,30 @@ def run_milestone4_tuning(
 
     question_bm25_texts = load_question_bm25_texts(processed_dir, store)
 
-    # Precompute month-level B3, graph, question_user_qtau, and top-max_k BM25 retrieval ONCE per month
-    month_base: list[dict[str, Any]] = []
+    simplex_weights = _simplex_3_weights(lin_step)
+    default_k = int(m3_config.retrieval.top_k)
+    default_gamma = float(m3_config.retrieval.seed_gamma)
+    default_lin_w = {"expertise": 0.5, "ppr": 0.3, "text_sim": 0.2}
+
+    # Build lightweight 1D metric accumulators per trial; stream chunks of 256 queries so RAM stays < 400 MB
+    valid_lin_by_gamma: dict[float, list[tuple[float, float, float]]] = {
+        g: [w for w in simplex_weights if not (w[2] <= 0.0 and not (g > 0.0 and w[1] > 0.0))]
+        for g in gamma_vals
+    }
+    rrf_acc: dict[tuple[int, float], tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]] = {
+        (k_v, g_v): ([], [], []) for k_v in k_vals for g_v in gamma_vals
+    }
+    lin_acc: dict[
+        tuple[int, float, tuple[float, float, float]],
+        tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]],
+    ] = {
+        (k_v, g_v, w): ([], [], [])
+        for k_v in k_vals
+        for g_v in gamma_vals
+        for w in valid_lin_by_gamma[g_v]
+    }
+
+    chunk_sz = 256
     for batch in val_tune_batches:
         snap = build_or_load_snapshot(
             month=batch.month,
@@ -1746,59 +1836,80 @@ def run_milestone4_tuning(
             snap.expertise.tag_idf,
             uniform=m3_config.graph.uniform_tag_weights,
         )
-        tie_keys = make_tie_break_keys(
-            batch.question_ids,
-            num_pool_users=len(pool_idx),
-            seed=m3_config.fusion.tie_break_seed,
-        )
         exp_mat = snap.expertise.e_sum if m3_config.quality.expertise_variant == "E_sum" else snap.expertise.e_prod
-        b3_raw = score_b3_quality_expertise(pi_mat, exp_mat, pool_idx)
-        ret_idx_max, ret_scores_max = retrieve_bm25_batch(bm25_idx, batch.bm25_texts, top_k=max_k)
+        exp_sub = exp_mat.tocsc()[:, pool_idx].tocsr() if len(pool_idx) > 0 else None
+        k_top = min(10, len(pool_uids))
+        n_q_m = len(batch.question_ids)
 
-        month_base.append(
-            {
-                "month": batch.month,
-                "gt": batch.useful_ground_truth,
-                "graph": w_graph,
-                "qu_qtau": qu_qtau,
-                "pool_idx": pool_idx,
-                "pool_uids": pool_uids,
-                "asker_pos": asker_pos,
-                "pi_mat": pi_mat,
-                "tie_keys": tie_keys,
-                "b3_raw": b3_raw.astype(np.float32, copy=False),
-                "b3_norm": normalize_component_scores(b3_raw).astype(np.float32, copy=False),
-                "ret_idx_max": ret_idx_max,
-                "ret_scores_max": ret_scores_max,
-            }
-        )
+        for c_start in range(0, n_q_m, chunk_sz):
+            c_end = min(c_start + chunk_sz, n_q_m)
+            c_qids = batch.question_ids[c_start:c_end]
+            c_pi = pi_mat[c_start:c_end]
+            c_asker = asker_pos[c_start:c_end]
+            c_gt = batch.useful_ground_truth[c_start:c_end]
+            c_texts = batch.bm25_texts[c_start:c_end]
+            c_tie = make_tie_break_keys(c_qids, num_pool_users=len(pool_idx), seed=m3_config.fusion.tie_break_seed)
 
-    def _eval_month_scores(month_score_iter) -> tuple[float, float, float, np.ndarray]:
-        ndcg_all: list[np.ndarray] = []
-        rec10_all: list[np.ndarray] = []
-        mrr10_all: list[np.ndarray] = []
-        for mb, scores in zip(month_base, month_score_iter):
-            k_top = min(10, len(mb["pool_uids"]))
-            ranked_pos = rank_candidates_with_tie_break(scores, mb["asker_pos"], mb["tie_keys"], top_k=k_top)
-            ranked_uids = (
-                mb["pool_uids"][ranked_pos] if k_top > 0 else np.empty((len(mb["gt"]), 0), dtype=np.int64)
+            c_b3_raw = (
+                np.asarray((c_pi @ exp_sub).toarray(), dtype=np.float64)
+                if exp_sub is not None
+                else np.empty((len(c_qids), 0), dtype=np.float64)
             )
-            m = evaluate_ranked_user_ids(ranked_uids, mb["gt"], k_ndcg=10, k_recall=(5, 10), k_mrr=10)
-            ndcg_all.append(m["ndcg@10"])
-            rec10_all.append(m["recall@10"])
-            mrr10_all.append(m["mrr@10"])
-        per_q = np.concatenate(ndcg_all) if ndcg_all else np.empty(0)
-        return (
-            float(per_q.mean()) if per_q.size else 0.0,
-            float(np.concatenate(rec10_all).mean()) if rec10_all else 0.0,
-            float(np.concatenate(mrr10_all).mean()) if mrr10_all else 0.0,
-            per_q,
-        )
+            c_b3_norm = normalize_component_scores(c_b3_raw).astype(np.float32, copy=False)
+            c_ret_idx_max, c_ret_sc_max = retrieve_bm25_batch(bm25_idx, c_texts, top_k=max_k)
 
-    simplex_weights = _simplex_3_weights(lin_step)
-    default_k = int(m3_config.retrieval.top_k)
-    default_gamma = float(m3_config.retrieval.seed_gamma)
-    default_lin_w = {"expertise": 0.5, "ppr": 0.3, "text_sim": 0.2}
+            for k_val in k_vals:
+                r_idx = c_ret_idx_max[:, :k_val]
+                r_sc = c_ret_sc_max[:, :k_val]
+                c_txt_raw = score_b6_text_sim(r_idx, r_sc, qu_qtau, pool_idx)
+                c_txt_norm = normalize_component_scores(c_txt_raw).astype(np.float32, copy=False)
+
+                for gamma_val in gamma_vals:
+                    c_ppr_raw = score_b6_ppr_with_text(
+                        pi_matrix=c_pi,
+                        retrieved_q_indices=r_idx,
+                        retrieved_q_scores=r_sc,
+                        graph=w_graph,
+                        pool_indices=pool_idx,
+                        gamma=gamma_val,
+                        damping=m3_config.graph.damping,
+                        tol=m3_config.graph.ppr_tol,
+                        max_iter=m3_config.graph.ppr_max_iter,
+                    )
+                    c_ppr_norm = normalize_component_scores(c_ppr_raw).astype(np.float32, copy=False)
+
+                    # 1. RRF on chunk
+                    rrf_s = fuse_rrf(
+                        {"expertise": c_b3_raw, "ppr": c_ppr_raw, "text_sim": c_txt_raw},
+                        rrf_k=m3_config.retrieval.rrf_k,
+                        tie_break_keys=c_tie,
+                    )
+                    r_pos = rank_candidates_with_tie_break(rrf_s, c_asker, c_tie, top_k=k_top)
+                    r_uids = pool_uids[r_pos] if k_top > 0 else np.empty((len(c_gt), 0), dtype=np.int64)
+                    rm = evaluate_ranked_user_ids(r_uids, c_gt, k_ndcg=10, k_recall=(5, 10), k_mrr=10)
+                    acc_r = rrf_acc[(k_val, gamma_val)]
+                    acc_r[0].append(rm["ndcg@10"])
+                    acc_r[1].append(rm["recall@10"])
+                    acc_r[2].append(rm["mrr@10"])
+                    del c_ppr_raw, rrf_s
+
+                    # 2. Linear simplex on chunk
+                    for w_tuple in valid_lin_by_gamma[gamma_val]:
+                        w_exp, w_ppr, w_txt = w_tuple
+                        lin_s = fuse_linear(
+                            {"expertise": c_b3_norm, "ppr": c_ppr_norm, "text_sim": c_txt_norm},
+                            {"expertise": w_exp, "ppr": w_ppr, "text_sim": w_txt},
+                        )
+                        l_pos = rank_candidates_with_tie_break(lin_s, c_asker, c_tie, top_k=k_top)
+                        l_uids = pool_uids[l_pos] if k_top > 0 else np.empty((len(c_gt), 0), dtype=np.int64)
+                        lm = evaluate_ranked_user_ids(l_uids, c_gt, k_ndcg=10, k_recall=(5, 10), k_mrr=10)
+                        acc_l = lin_acc[(k_val, gamma_val, w_tuple)]
+                        acc_l[0].append(lm["ndcg@10"])
+                        acc_l[1].append(lm["recall@10"])
+                        acc_l[2].append(lm["mrr@10"])
+                    del c_ppr_norm
+                del c_txt_raw, c_txt_norm
+        gc.collect()
 
     all_trials: list[dict[str, Any]] = []
     default_ndcg = -1.0
@@ -1818,49 +1929,12 @@ def run_milestone4_tuning(
     best_lin_per_q = np.empty(0, dtype=np.float64)
 
     for k_val in k_vals:
-        # TextSim depends only on K, not gamma
-        txt_raw_by_m: list[np.ndarray] = []
-        txt_norm_by_m: list[np.ndarray] = []
-        for mb in month_base:
-            r_idx = mb["ret_idx_max"][:, :k_val]
-            r_sc = mb["ret_scores_max"][:, :k_val]
-            t_raw = score_b6_text_sim(r_idx, r_sc, mb["qu_qtau"], mb["pool_idx"])
-            txt_raw_by_m.append(t_raw.astype(np.float32, copy=False))
-            txt_norm_by_m.append(normalize_component_scores(t_raw).astype(np.float32, copy=False))
-            del t_raw
-
         for gamma_val in gamma_vals:
-            ppr_raw_by_m: list[np.ndarray] = []
-            ppr_norm_by_m: list[np.ndarray] = []
-            for mb in month_base:
-                r_idx = mb["ret_idx_max"][:, :k_val]
-                r_sc = mb["ret_scores_max"][:, :k_val]
-                p_raw = score_b6_ppr_with_text(
-                    pi_matrix=mb["pi_mat"],
-                    retrieved_q_indices=r_idx,
-                    retrieved_q_scores=r_sc,
-                    graph=mb["graph"],
-                    pool_indices=mb["pool_idx"],
-                    gamma=gamma_val,
-                    damping=m3_config.graph.damping,
-                    tol=m3_config.graph.ppr_tol,
-                    max_iter=m3_config.graph.ppr_max_iter,
-                )
-                ppr_raw_by_m.append(p_raw.astype(np.float32, copy=False))
-                ppr_norm_by_m.append(normalize_component_scores(p_raw).astype(np.float32, copy=False))
-                del p_raw
-
-            # 1. RRF (parameter-free) — stream one month at a time to bound peak RAM
-            rrf_scores_iter = (
-                fuse_rrf(
-                    {"expertise": mb["b3_raw"], "ppr": ppr_raw_by_m[idx], "text_sim": txt_raw_by_m[idx]},
-                    rrf_k=m3_config.retrieval.rrf_k,
-                    tie_break_keys=mb["tie_keys"],
-                )
-                for idx, mb in enumerate(month_base)
-            )
-            r_ndcg, r_rec10, r_mrr10, r_per_q = _eval_month_scores(rrf_scores_iter)
-            del ppr_raw_by_m
+            rn_list, rr_list, rm_list = rrf_acc[(k_val, gamma_val)]
+            r_per_q = np.concatenate(rn_list) if rn_list else np.empty(0, dtype=np.float64)
+            r_ndcg = float(r_per_q.mean()) if r_per_q.size else 0.0
+            r_rec10 = float(np.concatenate(rr_list).mean()) if rr_list else 0.0
+            r_mrr10 = float(np.concatenate(rm_list).mean()) if rm_list else 0.0
             all_trials.append(
                 {
                     "top_k": k_val,
@@ -1877,22 +1951,13 @@ def run_milestone4_tuning(
                 best_rrf_meta = {"top_k": k_val, "seed_gamma": gamma_val, "method": "rrf", "weights": None}
                 best_rrf_per_q = r_per_q
 
-            # 2. Linear simplex (require text usage: w_txt > 0 or (gamma > 0 and w_ppr > 0))
-            for w_exp, w_ppr, w_txt in simplex_weights:
-                if w_txt <= 0.0 and not (gamma_val > 0.0 and w_ppr > 0.0):
-                    continue
-                lin_scores_iter = (
-                    fuse_linear(
-                        {
-                            "expertise": mb["b3_norm"],
-                            "ppr": ppr_norm_by_m[idx],
-                            "text_sim": txt_norm_by_m[idx],
-                        },
-                        {"expertise": w_exp, "ppr": w_ppr, "text_sim": w_txt},
-                    )
-                    for idx, mb in enumerate(month_base)
-                )
-                l_ndcg, l_rec10, l_mrr10, l_per_q = _eval_month_scores(lin_scores_iter)
+            for w_tuple in valid_lin_by_gamma[gamma_val]:
+                w_exp, w_ppr, w_txt = w_tuple
+                ln_list, lr_list, lm_list = lin_acc[(k_val, gamma_val, w_tuple)]
+                l_per_q = np.concatenate(ln_list) if ln_list else np.empty(0, dtype=np.float64)
+                l_ndcg = float(l_per_q.mean()) if l_per_q.size else 0.0
+                l_rec10 = float(np.concatenate(lr_list).mean()) if lr_list else 0.0
+                l_mrr10 = float(np.concatenate(lm_list).mean()) if lm_list else 0.0
                 w_dict = {"expertise": w_exp, "ppr": w_ppr, "text_sim": w_txt}
                 all_trials.append(
                     {
@@ -1923,10 +1988,6 @@ def run_milestone4_tuning(
                         "weights": w_dict,
                     }
                     best_lin_per_q = l_per_q
-            del ppr_norm_by_m
-            gc.collect()
-        del txt_raw_by_m, txt_norm_by_m
-        gc.collect()
 
     # Parsimony step 1: adopt linear over parameter-free RRF only if CI of (best_lin - best_rrf) > 0
     lin_vs_rrf_delta, lin_vs_rrf_lo, lin_vs_rrf_hi = paired_bootstrap_ci(
@@ -2016,6 +2077,7 @@ def benchmark_online_b6_latency(
     processed_dir: Path,
     snapshots_dir: Path,
     question_bm25_texts: list[str] | None = None,
+    max_queries: int = 256,
 ) -> dict[str, Any]:
     """Measure demo/online single-query B6 latency (BM25 + online question-seeded PPR + TextSim).
 
@@ -2055,8 +2117,9 @@ def benchmark_online_b6_latency(
         snapshot_day=snap.snapshot_day,
         activity_window_days=config.candidates.activity_window_days,
     )
+    n_queries = min(batch.query_tag_matrix.shape[0], int(max_queries))
     pi_mat = build_query_tag_weights(
-        batch.query_tag_matrix,
+        batch.query_tag_matrix[:n_queries],
         snap.expertise.tag_idf,
         uniform=config.graph.uniform_tag_weights,
     )
@@ -2069,8 +2132,9 @@ def benchmark_online_b6_latency(
         max_iter=config.graph.ppr_max_iter,
     )
 
-    # Batched reference for exact numerical verification
-    ret_idx_b, ret_sc_b = retrieve_bm25_batch(bm25_idx, batch.bm25_texts, top_k=config.retrieval.top_k)
+    # Batched reference for exact numerical verification (capped at max_queries to keep RAM bounded)
+    sample_texts = batch.bm25_texts[:n_queries]
+    ret_idx_b, ret_sc_b = retrieve_bm25_batch(bm25_idx, sample_texts, top_k=config.retrieval.top_k)
     batched_ppr = score_b6_ppr_with_text(
         pi_matrix=pi_mat,
         retrieved_q_indices=ret_idx_b,
@@ -2083,7 +2147,6 @@ def benchmark_online_b6_latency(
         max_iter=config.graph.ppr_max_iter,
     )
 
-    n_queries = len(batch.bm25_texts)
     gamma = float(config.retrieval.seed_gamma)
     online_bm25_ms = np.empty(n_queries, dtype=np.float64)
     online_ppr_ms = np.empty(n_queries, dtype=np.float64)
@@ -2092,7 +2155,7 @@ def benchmark_online_b6_latency(
 
     for i in range(n_queries):
         t0 = time.perf_counter()
-        q_idx_1, q_sc_1 = retrieve_bm25_batch(bm25_idx, [batch.bm25_texts[i]], top_k=config.retrieval.top_k)
+        q_idx_1, q_sc_1 = retrieve_bm25_batch(bm25_idx, [sample_texts[i]], top_k=config.retrieval.top_k)
         t1 = time.perf_counter()
 
         row = pi_mat.getrow(i)
