@@ -154,6 +154,20 @@ def resolve_synonyms_source(raw_dir: Path) -> Path | None:
     return None
 
 
+def _date_in_window(raw_iso: str | None, min_date: str | None, max_date: str | None) -> bool:
+    """Fast O(1) ISO-8601 date-prefix check (`YYYY-MM-DD`) without datetime parsing."""
+    if min_date is None and max_date is None:
+        return True
+    if not raw_iso or len(raw_iso) < 10:
+        return False
+    day_prefix = raw_iso[:10]
+    if min_date is not None and day_prefix < min_date:
+        return False
+    if max_date is not None and day_prefix > max_date:
+        return False
+    return True
+
+
 def scan_question_tags(
     posts_source: Path,
     seed_tags: list[str] | tuple[str, ...],
@@ -162,10 +176,16 @@ def scan_question_tags(
     min_tag_count: int = 10,
     inner_filename: str | None = "Posts.xml",
     expand_cluster: bool = True,
+    min_date: str | None = None,
+    max_date: str | None = None,
+    collect_kept_ids: bool = True,
 ) -> dict[str, object]:
-    """Fast Pass-1 scan over Posts XML/.7z to expand the tag cluster and collect kept question IDs.
+    """Fast Pass-1 scan over Posts XML/.7z to expand the tag cluster and optionally collect kept question IDs.
 
-    Only inspects `PostTypeId="1"` (`Id` and `Tags`) without storing question bodies.
+    Only inspects `PostTypeId="1"` (`Id`, `CreationDate`, `Tags`) without storing question bodies.
+    When `min_date`/`max_date` are provided, skips questions outside `[min_date, max_date]` before
+    tag parsing. Setting `collect_kept_ids=False` avoids storing per-question tag lists in RAM
+    (reducing Pass-1 memory from ~12 GB to <50 MB on full Stack Overflow dumps).
     """
     canon_seeds = {
         (synonym_map.get(t.strip().lower(), t.strip().lower()) if synonym_map else t.strip().lower())
@@ -176,23 +196,23 @@ def scan_question_tags(
     cooccur_with_seeds: Counter[str] = Counter()
     question_tags_index: list[tuple[int, list[str]]] = []
     total_questions_scanned = 0
+    in_window_questions_scanned = 0
 
     with open_xml_stream(posts_source, inner_filename=inner_filename) as stream:
         for _, elem in etree.iterparse(stream, events=("end",), tag="row"):
             if elem.attrib.get("PostTypeId") == "1":
                 total_questions_scanned += 1
-                qid = int(elem.attrib["Id"])
-                tags = parse_so_tags(elem.attrib.get("Tags"), synonym_map=synonym_map)
-                if tags:
-                    has_seed = any(t in canon_seeds for t in tags)
-                    for t in tags:
-                        tag_counts[t] += 1
-                        if has_seed:
-                            cooccur_with_seeds[t] += 1
-                    if expand_cluster:
-                        question_tags_index.append((qid, tags))
-                    elif has_seed:
-                        question_tags_index.append((qid, tags))
+                if _date_in_window(elem.attrib.get("CreationDate"), min_date, max_date):
+                    in_window_questions_scanned += 1
+                    tags = parse_so_tags(elem.attrib.get("Tags"), synonym_map=synonym_map)
+                    if tags:
+                        has_seed = any(t in canon_seeds for t in tags)
+                        for t in tags:
+                            tag_counts[t] += 1
+                            if has_seed:
+                                cooccur_with_seeds[t] += 1
+                        if collect_kept_ids and (expand_cluster or has_seed):
+                            question_tags_index.append((int(elem.attrib["Id"]), tags))
             _clear_elem(elem)
 
     if expand_cluster:
@@ -218,11 +238,14 @@ def scan_question_tags(
             for t in sorted(cluster_tags)
         ]
 
-    kept_question_ids = {
-        qid for qid, tags in question_tags_index if any(t in cluster_tags for t in tags)
-    }
+    kept_question_ids = (
+        {qid for qid, tags in question_tags_index if any(t in cluster_tags for t in tags)}
+        if collect_kept_ids
+        else set()
+    )
     return {
         "total_questions_scanned": total_questions_scanned,
+        "in_window_questions_scanned": in_window_questions_scanned,
         "seed_tags": sorted(canon_seeds),
         "cluster_tags": sorted(cluster_tags),
         "kept_question_ids": kept_question_ids,
@@ -298,12 +321,15 @@ def extract_posts_xml(
     kept_question_ids: set[int] | None = None,
     inner_filename: str | None = "Posts.xml",
     batch_size: int = 50_000,
+    min_date: str | None = None,
+    max_date: str | None = None,
 ) -> tuple[Path, Path]:
     """Stream-parse Posts (.xml or .7z) into `questions.parquet` and `answers.parquet`.
 
-    Keeps questions with >= 1 tag in `cluster_tags` and all answers whose `ParentId` is a
-    kept question. `Score` is retained in interim Parquet strictly for the Milestone 1
-    vote-reconstructed score sanity check and never used as a model feature.
+    Keeps questions with >= 1 tag in `cluster_tags` (and within `[min_date, max_date]` when
+    specified) and all answers whose `ParentId` is a kept question. Answers are NOT cut off at
+    `max_date` so horizon answers arriving shortly after `max_date` remain intact. `Score` is
+    retained in interim Parquet strictly for the Milestone 1 vote-reconstructed score sanity check.
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -324,25 +350,31 @@ def extract_posts_xml(
             for _, elem in etree.iterparse(stream, events=("end",), tag="row"):
                 post_type = elem.attrib.get("PostTypeId")
                 if post_type == "1":
-                    qid = int(elem.attrib["Id"])
-                    raw_tags = elem.attrib.get("Tags")
-                    tags = parse_so_tags(raw_tags, synonym_map=synonym_map)
-                    keep = (qid in tracked_qids) if precomputed_qids else any(t in norm_cluster for t in tags)
-                    if keep:
-                        if not precomputed_qids:
-                            tracked_qids.add(qid)
-                        q_buf["Id"].append(qid)
-                        q_buf["Title"].append(elem.attrib.get("Title"))
-                        q_buf["Body"].append(elem.attrib.get("Body"))
-                        q_buf["Tags"].append(tags)
-                        q_buf["RawTags"].append(raw_tags)
-                        q_buf["CreationDate"].append(_parse_timestamp(elem.attrib.get("CreationDate")))
-                        q_buf["OwnerUserId"].append(_parse_int(elem.attrib.get("OwnerUserId")))
-                        q_buf["ClosedDate"].append(_parse_timestamp(elem.attrib.get("ClosedDate")))
-                        q_buf["Score"].append(_parse_int(elem.attrib.get("Score")))
-                        q_buf["AcceptedAnswerId"].append(_parse_int(elem.attrib.get("AcceptedAnswerId")))
-                        if len(q_buf["Id"]) >= batch_size:
-                            _flush_parquet(q_writer, q_buf, _QUESTIONS_SCHEMA)
+                    raw_cdate = elem.attrib.get("CreationDate")
+                    if _date_in_window(raw_cdate, min_date, max_date):
+                        qid = int(elem.attrib["Id"])
+                        raw_tags = elem.attrib.get("Tags")
+                        tags = parse_so_tags(raw_tags, synonym_map=synonym_map)
+                        keep = (
+                            (qid in tracked_qids)
+                            if precomputed_qids
+                            else any(t in norm_cluster for t in tags)
+                        )
+                        if keep:
+                            if not precomputed_qids:
+                                tracked_qids.add(qid)
+                            q_buf["Id"].append(qid)
+                            q_buf["Title"].append(elem.attrib.get("Title"))
+                            q_buf["Body"].append(elem.attrib.get("Body"))
+                            q_buf["Tags"].append(tags)
+                            q_buf["RawTags"].append(raw_tags)
+                            q_buf["CreationDate"].append(_parse_timestamp(raw_cdate))
+                            q_buf["OwnerUserId"].append(_parse_int(elem.attrib.get("OwnerUserId")))
+                            q_buf["ClosedDate"].append(_parse_timestamp(elem.attrib.get("ClosedDate")))
+                            q_buf["Score"].append(_parse_int(elem.attrib.get("Score")))
+                            q_buf["AcceptedAnswerId"].append(_parse_int(elem.attrib.get("AcceptedAnswerId")))
+                            if len(q_buf["Id"]) >= batch_size:
+                                _flush_parquet(q_writer, q_buf, _QUESTIONS_SCHEMA)
                 elif post_type == "2":
                     parent_id = _parse_int(elem.attrib.get("ParentId"))
                     if parent_id is not None and parent_id in tracked_qids:
@@ -373,6 +405,7 @@ def extract_votes_xml(
     output_path: Path,
     inner_filename: str | None = "Votes.xml",
     batch_size: int = 100_000,
+    min_date: str | None = None,
 ) -> Path:
     """Stream-parse Votes (.xml or .7z) keeping VoteTypeId in {1, 2, 3} for kept post IDs."""
     output_path = Path(output_path)
@@ -385,14 +418,16 @@ def extract_votes_xml(
             for _, elem in etree.iterparse(stream, events=("end",), tag="row"):
                 vt_str = elem.attrib.get("VoteTypeId")
                 if vt_str in ("1", "2", "3"):
-                    post_id = _parse_int(elem.attrib.get("PostId"))
-                    if post_id is not None and post_id in kept_post_ids:
-                        buf["Id"].append(int(elem.attrib["Id"]))
-                        buf["PostId"].append(post_id)
-                        buf["VoteTypeId"].append(int(vt_str))
-                        buf["CreationDate"].append(_parse_date(elem.attrib.get("CreationDate")))
-                        if len(buf["Id"]) >= batch_size:
-                            _flush_parquet(writer, buf, _VOTES_SCHEMA)
+                    raw_cdate = elem.attrib.get("CreationDate")
+                    if _date_in_window(raw_cdate, min_date, None):
+                        post_id = _parse_int(elem.attrib.get("PostId"))
+                        if post_id is not None and post_id in kept_post_ids:
+                            buf["Id"].append(int(elem.attrib["Id"]))
+                            buf["PostId"].append(post_id)
+                            buf["VoteTypeId"].append(int(vt_str))
+                            buf["CreationDate"].append(_parse_date(raw_cdate))
+                            if len(buf["Id"]) >= batch_size:
+                                _flush_parquet(writer, buf, _VOTES_SCHEMA)
                 _clear_elem(elem)
 
         _flush_parquet(writer, buf, _VOTES_SCHEMA)

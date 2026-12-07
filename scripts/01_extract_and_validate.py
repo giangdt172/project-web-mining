@@ -9,6 +9,8 @@ import json
 import time
 from pathlib import Path
 
+import pyarrow.parquet as pq
+
 from so_expert_rec.config import load_config
 from so_expert_rec.data.extract import (
     collect_eval_question_ids,
@@ -34,10 +36,14 @@ def run_milestone_1(
     config_path: Path,
     expand_cluster: bool = True,
     skip_post_history: bool = False,
+    restrict_dates: bool = False,
 ) -> dict[str, object]:
     """Execute Milestone 1 end-to-end and write diagnostics to `reports/`."""
     t_start = time.perf_counter()
     cfg = load_config(config_path)
+    use_date_window = restrict_dates or cfg.splits.restrict_extraction_to_splits
+    min_date = cfg.splits.extraction_min_date() if use_date_window else None
+    max_date = cfg.splits.extraction_max_date() if use_date_window else None
 
     raw_dir = cfg.paths.raw_dir
     interim_dir = cfg.paths.interim_dir
@@ -67,7 +73,8 @@ def run_milestone_1(
     synonym_map = build_synonym_map(syn_src)
     print(f"      Loaded {len(synonym_map)} canonical tag synonym mappings.")
 
-    print(f"[2/6] Pass 1: scanning question tags in {posts_src[0]} (expand={expand_cluster})...")
+    window_msg = f", window=[{min_date} .. {max_date}]" if use_date_window else ""
+    print(f"[2/6] Pass 1: scanning question tags in {posts_src[0]} (expand={expand_cluster}{window_msg})...")
     scan_res = scan_question_tags(
         posts_source=posts_src[0],
         seed_tags=cfg.tag_cluster.seed_tags,
@@ -76,29 +83,17 @@ def run_milestone_1(
         min_tag_count=cfg.tag_cluster.min_tag_count,
         inner_filename=posts_src[1],
         expand_cluster=expand_cluster,
+        min_date=min_date,
+        max_date=max_date,
+        collect_kept_ids=False,
     )
     cluster_tags = set(scan_res["cluster_tags"])  # type: ignore[arg-type]
-    kept_qids = set(scan_res["kept_question_ids"])  # type: ignore[arg-type]
     print(
-        f"      Scanned {scan_res['total_questions_scanned']:,} questions -> "
-        f"{len(cluster_tags)} cluster tags -> {len(kept_qids):,} kept questions."
+        f"      Scanned {scan_res['total_questions_scanned']:,} questions "
+        f"({scan_res['in_window_questions_scanned']:,} in window) -> "
+        f"{len(cluster_tags)} cluster tags."
     )
 
-    cluster_meta_path = processed_dir / "cluster_tags.json"
-    cluster_meta_path.write_text(
-        json.dumps(
-            {
-                "seed_tags": scan_res["seed_tags"],
-                "cluster_tags": sorted(cluster_tags),
-                "cooccurrence_threshold": cfg.tag_cluster.cooccurrence_threshold,
-                "min_tag_count": cfg.tag_cluster.min_tag_count,
-                "total_questions_scanned": scan_res["total_questions_scanned"],
-                "kept_questions": len(kept_qids),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
     audit_rows = scan_res["audit_rows"]
     if audit_rows:
         with (tables_dir / "tag_cluster_audit.csv").open("w", encoding="utf-8", newline="") as fh:
@@ -122,8 +117,29 @@ def run_milestone_1(
         output_dir=interim_dir,
         cluster_tags=cluster_tags,
         synonym_map=synonym_map,
-        kept_question_ids=kept_qids,
+        kept_question_ids=None,
         inner_filename=posts_src[1],
+        min_date=min_date,
+        max_date=max_date,
+    )
+    kept_q_count = pq.read_metadata(questions_parquet).num_rows
+    print(f"      Extracted {kept_q_count:,} cluster questions.")
+    cluster_meta_path = processed_dir / "cluster_tags.json"
+    cluster_meta_path.write_text(
+        json.dumps(
+            {
+                "seed_tags": scan_res["seed_tags"],
+                "cluster_tags": sorted(cluster_tags),
+                "cooccurrence_threshold": cfg.tag_cluster.cooccurrence_threshold,
+                "min_tag_count": cfg.tag_cluster.min_tag_count,
+                "total_questions_scanned": scan_res["total_questions_scanned"],
+                "in_window_questions_scanned": scan_res["in_window_questions_scanned"],
+                "extraction_window": [min_date, max_date],
+                "kept_questions": kept_q_count,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
     )
     kept_post_ids = collect_kept_post_ids(questions_parquet, answers_parquet)
     votes_parquet = extract_votes_xml(
@@ -131,6 +147,7 @@ def run_milestone_1(
         kept_post_ids=kept_post_ids,
         output_path=interim_dir / "votes.parquet",
         inner_filename=votes_src[1],
+        min_date=min_date,
     )
     extract_tags_and_synonyms(
         tags_xml=tags_src[0] if tags_src else None,
@@ -144,6 +161,7 @@ def run_milestone_1(
         eval_qids = collect_eval_question_ids(
             questions_parquet=questions_parquet,
             eval_start=cfg.splits.val_tune_start,
+            eval_end=max_date,
         )
         print(f"      Extracting PostHistory (types 1/2/3/10) for {len(eval_qids):,} eval questions...")
         post_history_parquet = extract_post_history_xml(
@@ -215,7 +233,8 @@ def run_milestone_1(
     summary = {
         "elapsed_seconds": round(elapsed, 2),
         "cluster_tags_count": len(cluster_tags),
-        "kept_questions": len(kept_qids),
+        "kept_questions": kept_q_count,
+        "extraction_window": [min_date, max_date],
         "score_sanity": sanity,
         "answer_capture_by_day": ans_cap,
         "vote_capture_by_day": vote_cap,
@@ -241,11 +260,17 @@ def main() -> None:
         action="store_true",
         help="Skip PostHistory extraction (useful for quick smoke tests).",
     )
+    parser.add_argument(
+        "--restrict-dates",
+        action="store_true",
+        help="Restrict Pass-1/Pass-2 XML extraction to [splits.history_start, max split end].",
+    )
     args = parser.parse_args()
     run_milestone_1(
         config_path=args.config,
         expand_cluster=not args.no_expand,
         skip_post_history=args.skip_post_history,
+        restrict_dates=args.restrict_dates,
     )
 
 

@@ -418,3 +418,51 @@ def test_milestone1_streaming_from_single_site_7z_and_cli(tmp_path: Path) -> Non
     assert summary["score_sanity"]["exact_match_rate"] == pytest.approx(1.0)
     assert (tmp_path / "reports" / "figures" / "horizon_curves.png").exists()
     assert (tmp_path / "reports" / "figures" / "monthly_volumes.png").exists()
+
+
+def test_date_restricted_extraction_low_ram_and_compact_2019_config(tmp_path: Path) -> None:
+    """Verify date-bounded XML streaming, collect_kept_ids=False, and configs/compact_2019.yaml."""
+    compact_cfg = load_config(Path("configs/compact_2019.yaml"))
+    assert compact_cfg.splits.restrict_extraction_to_splits is True
+    assert compact_cfg.splits.has_shift_test() is False
+    assert compact_cfg.splits.test_shift_start is None
+    assert compact_cfg.splits.extraction_min_date() == "2018-01-01"
+    assert compact_cfg.splits.extraction_max_date() == "2020-03-31"
+
+    raw_dir = tmp_path / "raw"
+    _write_synthetic_dump(raw_dir)
+    syn_map = build_synonym_map(raw_dir / "TagSynonyms.csv")
+
+    # Restrict to [2021-07-01 .. 2022-03-31]: excludes Q100 (May 2021) and Q105 (Apr 2022)
+    # Also keeps answers arriving after max_date for in-window questions (if any)
+    scan_res = scan_question_tags(
+        posts_source=raw_dir / "Posts.xml",
+        seed_tags=("pytorch", "cuda"),
+        synonym_map=syn_map,
+        cooccurrence_threshold=0.4,
+        min_tag_count=1,
+        expand_cluster=True,
+        min_date="2021-07-01",
+        max_date="2022-03-31",
+        collect_kept_ids=False,
+    )
+    assert scan_res["kept_question_ids"] == set()
+    assert scan_res["in_window_questions_scanned"] == 4  # Q101, Q102, Q103, Q104
+
+    q_pq, a_pq = extract_posts_xml(
+        xml_path=raw_dir / "Posts.xml",
+        output_dir=tmp_path / "interim",
+        cluster_tags=set(scan_res["cluster_tags"]),  # type: ignore[arg-type]
+        synonym_map=syn_map,
+        kept_question_ids=None,
+        min_date="2021-07-01",
+        max_date="2022-03-31",
+    )
+    con = duckdb.connect()
+    try:
+        qids = [r[0] for r in con.execute(f"SELECT Id FROM read_parquet('{q_pq}') ORDER BY Id").fetchall()]
+        a_pids = {r[0] for r in con.execute(f"SELECT DISTINCT ParentId FROM read_parquet('{a_pq}')").fetchall()}
+    finally:
+        con.close()
+    assert qids == [101, 103, 104]  # Q100 (too early), Q105 (too late), Q102 (no seed co-occur in window)
+    assert a_pids == {101, 103, 104}
