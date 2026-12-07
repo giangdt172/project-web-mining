@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Milestones 2–4: Staged validation tuning (Stages 0, 1, 1b, 2, 3-BM25), overfitting check, H1–H4 & latency."""
+"""Milestones 2–4 and 6: Staged validation tuning (Stages 0, 1, 1b, 2, 3), overfitting check, H1–H4 & latency."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from so_expert_rec.evaluation.tuning import (
     run_milestone3_validation,
     run_milestone4_tuning,
     run_milestone4_validation,
+    run_milestone6_tuning,
+    run_milestone6_validation,
     run_overfitting_check,
     run_staged_tuning,
 )
@@ -49,9 +51,10 @@ def main() -> None:
     parser.add_argument(
         "--milestone",
         type=int,
-        choices=[2, 3, 4],
+        choices=[2, 3, 4, 6],
         default=4,
-        help="Milestone to run: 2 (B0–B3, H1), 3 (B4/B4w/B5, H1–H3), or 4 (BM25 B6, H1–H4).",
+        help="Milestone to run: 2 (B0–B3, H1), 3 (B4/B4w/B5, H1–H3), "
+        "4 (BM25 B6, H1–H4), or 6 (pick BM25, dense or hybrid for B6; needs embeddings).",
     )
     parser.add_argument(
         "--stage2-from",
@@ -63,7 +66,7 @@ def main() -> None:
         "--stage3-from",
         type=Path,
         default=None,
-        help="Optional tuned Milestone 3 YAML to start Stage 3 (BM25 B6) from directly.",
+        help="Optional tuned Milestone 3 YAML to start Stage 3 (B6; milestone 4 or 6) from directly.",
     )
     parser.add_argument(
         "--skip-tuning",
@@ -71,6 +74,8 @@ def main() -> None:
         help="Evaluate given config on validation without grid search.",
     )
     args = parser.parse_args()
+    if args.milestone == 6 and args.skip_tuning:
+        parser.error("--milestone 6 selects a variant by tuning; --skip-tuning does not apply.")
 
     t0 = time.perf_counter()
     start_cfg_path = args.stage3_from or args.stage2_from or args.config
@@ -227,9 +232,29 @@ def main() -> None:
         print(f"\nMilestone 3 completed in {time.perf_counter() - t0:.2f}s -> {tables_dir}")
         return
 
-    # --- Milestone 4 (BM25 + B6 + H4) ---
+    # --- Milestones 4 (BM25 B6) and 6 (text variant selection) ---
     b5_fusion_ref = (m3_cfg.fusion.method, dict(m3_cfg.fusion.weights))
-    if args.skip_tuning:
+    if args.milestone == 6:
+        print("[M6] Tuning Stage 3 for every text variant on val months 1–4...")
+        m6_cfg, variant_cfgs, m6_tune = run_milestone6_tuning(
+            m3_config=m3_cfg,
+            grid_path=args.grid,
+            snapshots_dir=m3_cfg.paths.snapshots_dir,
+            output_dir=tables_dir,
+            store=store,
+        )
+        for row in m6_tune["variant_comparison"]:
+            c = variant_cfgs[row["variant"]]
+            print(
+                f"      {row['variant']:<18s} {row['ndcg_at_10']:.4f} | {row['best_variant']} minus this: "
+                f"{row['best_minus_this']:+.4f} [{row['ci_low']:+.4f}, {row['ci_high']:+.4f}] | "
+                f"K={c.retrieval.top_k}, gamma={c.retrieval.seed_gamma}, {c.fusion.method} {c.fusion.weights}"
+            )
+        print(f"      Selected M6 text variant: {m6_tune['selected_variant']}")
+        (tables_dir / "tuned_milestone6_config.yaml").write_text(
+            yaml.safe_dump(config_to_dict(m6_cfg), sort_keys=False), encoding="utf-8"
+        )
+    elif args.skip_tuning:
         m4_cfg = m3_cfg
         print("[M4] Skipping Stage 3 BM25 grid search (--skip-tuning).")
     else:
@@ -264,14 +289,30 @@ def main() -> None:
             yaml.safe_dump(config_to_dict(m4_cfg), sort_keys=False), encoding="utf-8"
         )
 
-    print("[M4] Running Milestone 4 validation (B0–B6, H1–H4 Holm, online B6 latency)...")
-    val_report = run_milestone4_validation(
-        m4_config=m4_cfg,
-        m3_b5_fusion=b5_fusion_ref,
-        snapshots_dir=m4_cfg.paths.snapshots_dir,
-        output_dir=tables_dir,
-        store=store,
-    )
+    print(f"[M{args.milestone}] Running validation (B0–B6, H1–H4 Holm, online B6 latency)...")
+    if args.milestone == 6:
+        val_report = run_milestone6_validation(
+            selected_config=m6_cfg,
+            variant_configs=variant_cfgs,
+            m3_b5_fusion=b5_fusion_ref,
+            snapshots_dir=m6_cfg.paths.snapshots_dir,
+            output_dir=tables_dir,
+            store=store,
+        )
+        print("\n=== Every tuned variant on months 5–6 (overfitting check; not used to select) ===")
+        for variant, systems in val_report["variants_val_check_months_5_6"].items():
+            print(
+                f"  {variant:<18s} B6={systems['B6']['ndcg_at_10']:.4f} "
+                f"B6_text_sim={systems['B6_text_sim']['ndcg_at_10']:.4f}"
+            )
+    else:
+        val_report = run_milestone4_validation(
+            m4_config=m4_cfg,
+            m3_b5_fusion=b5_fusion_ref,
+            snapshots_dir=m4_cfg.paths.snapshots_dir,
+            output_dir=tables_dir,
+            store=store,
+        )
 
     for section_key, label in [
         ("val_check_months_5_6", "Validation Months 5–6 (Overfitting Check)"),
@@ -301,18 +342,18 @@ def main() -> None:
 
     lat = val_report.get("online_b6_latency_benchmark", {})
     if lat:
-        lb = lat["online_bm25_ms"]
+        lb = lat["online_retrieval_ms"]
         lp = lat["online_ppr_with_qseeds_ms"]
         lt = lat["online_b6_total_ms"]
         print(
             f"\n=== Demo / Online B6 Latency ({lat['month']}, N={lat['num_queries']}, K={lat['top_k']}, gamma={lat['seed_gamma']}) ===\n"
-            f"  BM25 retrieval:    p50={lb['p50_ms']:.3f} ms, p95={lb['p95_ms']:.3f} ms/query\n"
+            f"  Text retrieval:    p50={lb['p50_ms']:.3f} ms, p95={lb['p95_ms']:.3f} ms/query\n"
             f"  Online PPR+qseeds: p50={lp['p50_ms']:.3f} ms, p95={lp['p95_ms']:.3f} ms/query\n"
             f"  Total online B6:   p50={lt['p50_ms']:.3f} ms, p95={lt['p95_ms']:.3f} ms/query\n"
             f"  Max |online - batched| question-seeded PPR diff: {lat['max_abs_diff_online_vs_batched_ppr']:.2e}"
         )
 
-    print(f"\nMilestone 4 completed in {time.perf_counter() - t0:.2f}s -> {tables_dir}")
+    print(f"\nMilestone {args.milestone} completed in {time.perf_counter() - t0:.2f}s -> {tables_dir}")
 
 
 if __name__ == "__main__":

@@ -131,12 +131,12 @@ def main() -> None:
 
     lat = report.get("online_b6_latency_benchmark") or {}
     if lat:
-        lb = lat["online_bm25_ms"]
+        lb = lat["online_retrieval_ms"]
         lp = lat["online_ppr_with_qseeds_ms"]
         lt = lat["online_b6_total_ms"]
         print(
             f"\n=== Online B6 Demo Latency ({lat['month']}, N={lat['num_queries']}) ===\n"
-            f"  BM25 retrieval:    p50={lb['p50_ms']:.3f} ms, p95={lb['p95_ms']:.3f} ms/query\n"
+            f"  Text retrieval:    p50={lb['p50_ms']:.3f} ms, p95={lb['p95_ms']:.3f} ms/query\n"
             f"  Online PPR+qseeds: p50={lp['p50_ms']:.3f} ms, p95={lp['p95_ms']:.3f} ms/query\n"
             f"  Total online B6:   p50={lt['p50_ms']:.3f} ms, p95={lt['p95_ms']:.3f} ms/query\n"
             f"  Max |online - batched| PPR diff: {lat['max_abs_diff_online_vs_batched_ppr']:.2e}"

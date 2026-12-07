@@ -1,6 +1,6 @@
 # Chuẩn bị embedding dataset trên Kaggle
 
-Trạng thái: đã chuẩn bị notebook xuất artifact cho phần dense embeddings của Milestone 6 (§6 thiết kế v3). **Chưa tích hợp dense/hybrid retrieval vào pipeline**. Chỉ bắt đầu tích hợp sau khi chạy Kaggle và có embedding thật.
+Trạng thái: code cho Milestone 6 (§6 thiết kế v3) đã xong và đã kiểm tra bằng **dữ liệu tổng hợp**. **Chưa chạy trên embedding thật, nên chưa chọn text variant.** Việc còn lại: chạy notebook trên Kaggle, giải nén artifact, rồi chạy bước 5.
 
 Notebook: [`notebooks/08_kaggle_embed_dataset.ipynb`](../notebooks/08_kaggle_embed_dataset.ipynb). Notebook độc lập, không cần clone/install repo trên Kaggle.
 
@@ -65,19 +65,38 @@ Notebook resolve model revision thành commit SHA trước khi load. Các tùy c
 
 ## 5. Sau khi có embedding thật
 
-Giải nén vào `data/embeddings/sample_ds/minilm/` và `data/embeddings/sample_ds/bge_small/`, hoặc thư mục run tương ứng. Với default config có thể dùng `data/embeddings/minilm/` và `data/embeddings/bge_small/`. Giữ mapping, manifest và model cùng vectors; chưa đổi `retrieval.variant`.
-
-Phần việc tiếp theo chỉ thực hiện khi có artifact:
-
-1. Kiểm tra checksum, input hashes, row alignment và provenance của query trên dataset thật.
-2. Implement loader memory-map và exact date-prefix cosine search trong `retrieval/dense.py`, kiểm tra strict boundary.
-3. Nối dense/hybrid vào snapshot, B6, tuning và query encoding đúng model/prompt; chọn variant trên validation.
-4. Chỉ chạy frozen test khi đã chốt config.
-
-## 6. Kiểm tra local
+Giải nén vào `data/embeddings/sample_ds/minilm/` và `data/embeddings/sample_ds/bge_small/` (với default config: `data/embeddings/minilm/` và `data/embeddings/bge_small/`). Giữ nguyên manifest, mapping và model cùng vectors. Sau đó chạy:
 
 ```bash
-python -m pytest -q tests/test_kaggle_embedding_notebook.py
+uv run python scripts/04_run_tuning.py --milestone 6 --stage3-from reports/sample_ds/tables/tuned_milestone3_config.yaml
 ```
 
-Tests chạy các cell helper từ chính notebook với Parquet/NPZ tổng hợp và encoder giả, không cần GPU/download. Bao phủ sort/tie-break, ID alignment, strict month prefix, resume sau interruption, từ chối checkpoint khác model/prompt, L2 validation, export artifact cho cả hai prompt policies và phát hiện file hỏng qua checksum. Đây chưa phải kết quả chạy embedding thật trên Kaggle.
+Không cần GPU hay extra `dense`. Lệnh này:
+
+1. Kiểm tra checksum, hash của hai file input và thứ tự ID/ngày. Nếu artifact thiếu, hỏng hoặc thuộc lần build dataset khác, lệnh dừng trước khi tuning. Build lại dataset thì phải embed lại.
+2. Tune Stage 3 (cùng grid `K`, `γ`, fusion như Milestone 4) trên validation tháng 1–4 cho từng variant: `bm25`, `dense_minilm`, `dense_bge_small`, `hybrid_minilm`, `hybrid_bge_small`. Nếu mới có một model, bỏ các variant còn thiếu khỏi `retrieval_variant` trong một bản sao của `configs/tuning_grid.yaml` và truyền `--grid`.
+3. Chọn variant **đơn giản nhất** mà bootstrap CI 95% của hiệu NDCG@10 so với variant tốt nhất không loại trừ 0 (thứ tự: BM25, dense, hybrid).
+4. Chạy validation B0–B6 và H1–H4 với variant được chọn. Bảng mọi variant trên tháng 5–6 chỉ để kiểm tra overfitting, không dùng để chọn lại.
+
+Kết quả ở `reports/<run>/tables/`: `milestone6_tuning.json`, `tuned_milestone6_config.yaml`, `milestone6_val_evaluation.json`. Kết quả Milestone 4 không bị ghi đè. Các script 05 và 06 đọc `retrieval.variant` từ config, nên dùng được luôn `tuned_milestone6_config.yaml`; script 05 vẫn chỉ chạy khi đã chốt config.
+
+Latency trong báo cáo tra query vector tính sẵn, **không gồm** thời gian encode câu hỏi mới. Với câu hỏi mới (demo), `DenseEmbeddings.encode_queries` dùng đúng model và prompt trong artifact và cần extra `dense`.
+
+## 6. Code
+
+| File | Nội dung |
+|---|---|
+| `retrieval/dense.py` | Nạp và kiểm tra artifact (memory-map), cosine search chính xác trên prefix `< M-01` |
+| `retrieval/text.py` | `TextRetriever`: một interface cho BM25, dense và hybrid RRF |
+| `features/snapshot.py` | `build_text_retriever(...)`: tạo retriever point-in-time theo config |
+| `evaluation/tuning.py` | `run_milestone6_tuning`, `select_text_variant`, `run_milestone6_validation` |
+
+Trước đây evaluation luôn dùng BM25 dù `retrieval.variant` là gì; giờ giá trị này có hiệu lực. Trong báo cáo latency, `online_bm25_ms` đổi tên thành `online_retrieval_ms` và `bm25_num_docs` thành `corpus_num_docs`.
+
+## 7. Kiểm tra local
+
+```bash
+uv run pytest -q tests/test_kaggle_embedding_notebook.py tests/test_dense_retrieval.py
+```
+
+Không cần GPU, download hay dữ liệu thật. `test_kaggle_embedding_notebook.py` kiểm tra các helper của notebook. `test_dense_retrieval.py` kiểm tra ranh giới tháng (leakage), artifact sai hoặc cũ, quy tắc chọn variant, và chạy thử toàn bộ quy trình: code notebook với encoder giả → ZIP → giải nén → script 04, 05, 06. Các test này chứng minh code chạy được, **không** nói gì về chất lượng ranking.

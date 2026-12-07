@@ -58,7 +58,7 @@ uv sync --all-extras
 
 [`notebooks/08_kaggle_embed_dataset.ipynb`](notebooks/08_kaggle_embed_dataset.ipynb) creates MiniLM and BGE-small embeddings independently on Kaggle GPU. Upload `eval_queries.parquet` and `answer_tag_weights.npz` from the same processed dataset, set `INPUT_DIR`, and run the notebook. It exports date-sorted, L2-normalized float32 vectors, ID/date mappings, separate query vectors, model revisions, checksums, and resumable checkpoints.
 
-See [the preparation guide](docs/milestone_6_embedding_preparation.md) for input paths, Kaggle setup, outputs, and provenance limitations. Dense/hybrid pipeline integration is deferred until the real embedding artifacts are available.
+See [the preparation guide](docs/milestone_6_embedding_preparation.md) for input paths, Kaggle setup, outputs, and provenance limitations. Once the artifacts are unzipped, `scripts/04_run_tuning.py --milestone 6` compares BM25, dense and hybrid retrieval on validation and selects one.
 
 ## Graph Visualizations
 

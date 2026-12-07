@@ -34,12 +34,13 @@ from so_expert_rec.features.snapshot import (
     MonthlySnapshot,
     PrecomputedStore,
     build_decayed_activity_matrix,
-    build_or_load_bm25_snapshot,
     build_or_load_graph_snapshot,
     build_or_load_snapshot,
     build_recent_tag_counts,
     build_snapshot_question_user_qtau,
+    build_text_retriever,
     compute_user_last_answer_day,
+    load_configured_dense_embeddings,
     load_question_bm25_texts,
     month_start_day,
     month_start_ts,
@@ -69,7 +70,9 @@ from so_expert_rec.models.fusion import (
     rank_candidates_with_tie_break,
     rank_sparse_candidates_top_k,
 )
-from so_expert_rec.retrieval.bm25 import BM25SnapshotIndex, retrieve_bm25_batch
+from so_expert_rec.retrieval.bm25 import BM25SnapshotIndex
+from so_expert_rec.retrieval.dense import DENSE_MODELS, parse_retrieval_variant
+from so_expert_rec.retrieval.text import TextRetriever
 
 
 @dataclass
@@ -271,15 +274,18 @@ def evaluate_systems_on_batches(
 
     needs_weighted_graph = any(s in ("B4w", "B4w_1hop", "B5", "B6_ppr_text", "B6") for s in systems)
     needs_unweighted_graph = "B4" in systems
-    needs_bm25 = any(s in ("B6_ppr_text", "B6_text_sim", "B6") for s in systems)
+    needs_text = any(s in ("B6_ppr_text", "B6_text_sim", "B6") for s in systems)
     b4_d = config.baselines.b4_damping if b4_damping_override is None else float(b4_damping_override)
     b5_method, b5_weights = (
         b5_fusion_override if b5_fusion_override is not None else (config.fusion.method, config.fusion.weights)
     )
 
     loaded_corpus_texts = question_bm25_texts
-    if needs_bm25 and loaded_corpus_texts is None and bm25_indices_by_month is None:
-        loaded_corpus_texts = load_question_bm25_texts(processed_dir, store)
+    if needs_text and loaded_corpus_texts is None and bm25_indices_by_month is None:
+        uses_bm25, _ = parse_retrieval_variant(config.retrieval.variant, config.retrieval.dense_model)
+        if uses_bm25:
+            loaded_corpus_texts = load_question_bm25_texts(processed_dir, store)
+    dense = load_configured_dense_embeddings(config, processed_dir, store) if needs_text else None
 
     pool_sizes: list[int] = []
     per_month_records: list[dict[str, Any]] = []
@@ -329,21 +335,20 @@ def evaluate_systems_on_batches(
                     use_cache=use_snapshot_cache,
                 )
 
-        bm25_idx: BM25SnapshotIndex | None = None
+        retriever: TextRetriever | None = None
         qu_qtau: sparse.csr_matrix | None = None
-        if needs_bm25:
-            if bm25_indices_by_month is not None and batch.month in bm25_indices_by_month:
-                bm25_idx = bm25_indices_by_month[batch.month]
-            else:
-                bm25_idx = build_or_load_bm25_snapshot(
-                    month=batch.month,
-                    processed_dir=processed_dir,
-                    snapshots_dir=snapshots_dir,
-                    store=store,
-                    snapshot=snap,
-                    question_bm25_texts=loaded_corpus_texts,
-                    use_cache=use_snapshot_cache,
-                )
+        if needs_text:
+            retriever = build_text_retriever(
+                month=batch.month,
+                config=config,
+                processed_dir=processed_dir,
+                snapshots_dir=snapshots_dir,
+                store=store,
+                question_bm25_texts=loaded_corpus_texts,
+                dense=dense,
+                bm25_index=(bm25_indices_by_month or {}).get(batch.month),
+                use_cache=use_snapshot_cache,
+            )
             qu_qtau, _, _, _ = build_snapshot_question_user_qtau(store, snap, unweighted=False)
 
         pool_idx = build_shared_candidate_pool(
@@ -434,7 +439,7 @@ def evaluate_systems_on_batches(
                 seed=config.fusion.tie_break_seed,
             )
 
-            # Memoize B3, B4w, BM25 retrieval, B6_ppr_text, and B6_text_sim per chunk
+            # Memoize B3, B4w, text retrieval, B6_ppr_text, and B6_text_sim per chunk
             cached_b3: np.ndarray | None = None
             cached_b3_ms = 0.0
             cached_b4w: np.ndarray | None = None
@@ -484,15 +489,16 @@ def evaluate_systems_on_batches(
                     cached_b4w_ms = (time.perf_counter() - ts) * 1000.0
                 return cached_b4w, cached_b4w_ms
 
-            def _get_bm25_retrieval(
-                _bm25: BM25SnapshotIndex | None = bm25_idx,
+            def _get_retrieval(
+                _retriever: TextRetriever | None = retriever,
                 _texts: list[str] = c_bm25_texts,
+                _qids: np.ndarray = c_qids,
             ) -> tuple[np.ndarray, np.ndarray, float]:
                 nonlocal cached_ret, cached_ret_ms
                 if cached_ret is None:
-                    assert _bm25 is not None
+                    assert _retriever is not None
                     ts = time.perf_counter()
-                    cached_ret = retrieve_bm25_batch(_bm25, _texts, top_k=config.retrieval.top_k)
+                    cached_ret = _retriever.retrieve(_texts, _qids, top_k=config.retrieval.top_k)
                     cached_ret_ms = (time.perf_counter() - ts) * 1000.0
                 return cached_ret[0], cached_ret[1], cached_ret_ms
 
@@ -504,7 +510,7 @@ def evaluate_systems_on_batches(
                 nonlocal cached_b6_ppr, cached_b6_ppr_ms
                 if cached_b6_ppr is None:
                     assert _w_graph is not None
-                    r_idx, r_scores, _ = _get_bm25_retrieval()
+                    r_idx, r_scores, _ = _get_retrieval()
                     ts = time.perf_counter()
                     if config.graph.one_hop_only:
                         cached_b6_ppr = score_b6_one_hop_with_text(
@@ -537,7 +543,7 @@ def evaluate_systems_on_batches(
                 nonlocal cached_b6_txt, cached_b6_txt_ms
                 if cached_b6_txt is None:
                     assert _qu is not None
-                    r_idx, r_scores, _ = _get_bm25_retrieval()
+                    r_idx, r_scores, _ = _get_retrieval()
                     ts = time.perf_counter()
                     cached_b6_txt = score_b6_text_sim(r_idx, r_scores, _qu, _pool)
                     cached_b6_txt_ms = (time.perf_counter() - ts) * 1000.0
@@ -611,20 +617,20 @@ def evaluate_systems_on_batches(
                     ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
                     elapsed_ms = b3_ms + b4w_ms + (time.perf_counter() - t_fuse) * 1000.0
                 elif sys_name == "B6_ppr_text":
-                    _, _, ret_ms = _get_bm25_retrieval()
+                    _, _, ret_ms = _get_retrieval()
                     raw_scores, ppr_ms = _get_b6_ppr_text()
                     t_rank = time.perf_counter()
                     ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
                     elapsed_ms = ret_ms + ppr_ms + (time.perf_counter() - t_rank) * 1000.0
                 elif sys_name == "B6_text_sim":
-                    _, _, ret_ms = _get_bm25_retrieval()
+                    _, _, ret_ms = _get_retrieval()
                     raw_scores, txt_ms = _get_b6_text_sim()
                     t_rank = time.perf_counter()
                     ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
                     elapsed_ms = ret_ms + txt_ms + (time.perf_counter() - t_rank) * 1000.0
                 elif sys_name == "B6":
                     b3_s, b3_ms = _get_b3()
-                    _, _, ret_ms = _get_bm25_retrieval()
+                    _, _, ret_ms = _get_retrieval()
                     ppr_s, ppr_ms = _get_b6_ppr_text()
                     txt_s, txt_ms = _get_b6_text_sim()
                     t_fuse = time.perf_counter()
@@ -1983,19 +1989,28 @@ def _simplex_3_weights(step: float) -> list[tuple[float, float, float]]:
     return out
 
 
-def run_milestone4_tuning(
+def _tune_stage3_variant(
     m3_config: ExperimentConfig,
     grid_path: Path,
     snapshots_dir: Path,
-    output_dir: Path,
-    store: PrecomputedStore | None = None,
-) -> tuple[ExperimentConfig, dict[str, Any]]:
-    """Execute Milestone 4 Stage 3 (BM25 K, gamma, and 3-way fusion for B6) on val months 1–4 (Section 9.4)."""
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    store: PrecomputedStore,
+    variant: str,
+) -> tuple[ExperimentConfig, dict[str, Any], np.ndarray]:
+    """Tune Stage 3 (K, gamma, 3-way B6 fusion) for one text variant on val months 1–4 (Section 9.4).
+
+    Every variant gets the same grid and parsimony rules. Returns the tuned config, a report keyed
+    `stage_3_<variant>_*`, and the selected trial's per-query NDCG@10.
+    """
     processed_dir = m3_config.paths.processed_dir
-    if store is None:
-        store = PrecomputedStore.load(processed_dir)
+    uses_bm25, dense_key = parse_retrieval_variant(variant, m3_config.retrieval.dense_model)
+    m3_config = replace(
+        m3_config,
+        retrieval=replace(
+            m3_config.retrieval,
+            variant=variant,
+            dense_model=DENSE_MODELS[dense_key] if dense_key else m3_config.retrieval.dense_model,
+        ),
+    )
 
     with Path(grid_path).open("r", encoding="utf-8") as fh:
         grid: dict[str, Any] = yaml.safe_load(fh) or {}
@@ -2013,9 +2028,9 @@ def run_milestone4_tuning(
     k_vals = sorted({int(x) for x in s3.get("top_k", [20, 50, 100])})
     gamma_vals = [float(x) for x in s3.get("seed_gamma", [0.0, 0.2, 0.4, 0.6])]
     lin_step = float(s3.get("linear_weight_step", 0.1))
-    max_k = max(k_vals) if k_vals else 50
 
-    question_bm25_texts = load_question_bm25_texts(processed_dir, store)
+    question_bm25_texts = load_question_bm25_texts(processed_dir, store) if uses_bm25 else None
+    dense = load_configured_dense_embeddings(m3_config, processed_dir, store)
 
     simplex_weights = _simplex_3_weights(lin_step)
     default_k = int(m3_config.retrieval.top_k)
@@ -2060,13 +2075,14 @@ def run_milestone4_tuning(
             unweighted=False,
             use_cache=True,
         )
-        bm25_idx = build_or_load_bm25_snapshot(
+        retriever = build_text_retriever(
             month=batch.month,
+            config=m3_config,
             processed_dir=processed_dir,
             snapshots_dir=snapshots_dir,
             store=store,
-            snapshot=snap,
             question_bm25_texts=question_bm25_texts,
+            dense=dense,
             use_cache=True,
         )
         qu_qtau, _, _, _ = build_snapshot_question_user_qtau(store, snap, unweighted=False)
@@ -2106,11 +2122,10 @@ def run_milestone4_tuning(
                 else np.empty((len(c_qids), 0), dtype=np.float64)
             )
             c_b3_norm = normalize_component_scores(c_b3_raw).astype(np.float32, copy=False)
-            c_ret_idx_max, c_ret_sc_max = retrieve_bm25_batch(bm25_idx, c_texts, top_k=max_k)
+            c_retrieved = retriever.retrieve_many_k(c_texts, c_qids, k_vals)
 
             for k_val in k_vals:
-                r_idx = c_ret_idx_max[:, :k_val]
-                r_sc = c_ret_sc_max[:, :k_val]
+                r_idx, r_sc = c_retrieved[k_val]
                 c_txt_raw = score_b6_text_sim(r_idx, r_sc, qu_qtau, pool_idx)
                 c_txt_norm = normalize_component_scores(c_txt_raw).astype(np.float32, copy=False)
 
@@ -2270,6 +2285,7 @@ def run_milestone4_tuning(
                 "weights": default_lin_w,
             }
             winner_ndcg = default_ndcg
+            winner_per_q = default_per_q
     else:
         w_delta, w_lo, w_hi = 0.0, 0.0, 0.0
         adopted_tuned_over_default = True
@@ -2278,7 +2294,6 @@ def run_milestone4_tuning(
         m3_config,
         retrieval=replace(
             m3_config.retrieval,
-            variant="bm25",
             top_k=int(winner_meta["top_k"]),
             seed_gamma=float(winner_meta["seed_gamma"]),
         ),
@@ -2295,29 +2310,173 @@ def run_milestone4_tuning(
 
     all_trials.sort(key=lambda r: -r["ndcg_at_10"])
     tuning_report = {
-        "stage_3_bm25_default_ndcg10": default_ndcg,
-        "stage_3_bm25_best_rrf_ndcg10": best_rrf_ndcg,
-        "stage_3_bm25_best_rrf_params": best_rrf_meta,
-        "stage_3_bm25_best_linear_ndcg10": best_lin_ndcg,
-        "stage_3_bm25_best_linear_params": best_lin_meta,
-        "stage_3_bm25_linear_vs_rrf_bootstrap": {
+        f"stage_3_{variant}_default_ndcg10": default_ndcg,
+        f"stage_3_{variant}_best_rrf_ndcg10": best_rrf_ndcg,
+        f"stage_3_{variant}_best_rrf_params": best_rrf_meta,
+        f"stage_3_{variant}_best_linear_ndcg10": best_lin_ndcg,
+        f"stage_3_{variant}_best_linear_params": best_lin_meta,
+        f"stage_3_{variant}_linear_vs_rrf_bootstrap": {
             "delta": lin_vs_rrf_delta,
             "ci_low": lin_vs_rrf_lo,
             "ci_high": lin_vs_rrf_hi,
             "adopted_linear_over_rrf": adopted_linear_over_rrf,
         },
-        "stage_3_bm25_winner_vs_default_bootstrap": {
+        f"stage_3_{variant}_winner_vs_default_bootstrap": {
             "delta": w_delta,
             "ci_low": w_lo,
             "ci_high": w_hi,
             "adopted_tuned_over_default": adopted_tuned_over_default,
         },
-        "stage_3_bm25_selected_ndcg10": winner_ndcg,
-        "stage_3_bm25_top10_trials": all_trials[:10],
+        f"stage_3_{variant}_selected_ndcg10": winner_ndcg,
+        f"stage_3_{variant}_top10_trials": all_trials[:10],
         "selected_config": config_to_dict(m4_cfg),
     }
+    return m4_cfg, tuning_report, winner_per_q
+
+
+def run_milestone4_tuning(
+    m3_config: ExperimentConfig,
+    grid_path: Path,
+    snapshots_dir: Path,
+    output_dir: Path,
+    store: PrecomputedStore | None = None,
+) -> tuple[ExperimentConfig, dict[str, Any]]:
+    """Execute Milestone 4 Stage 3 (BM25 K, gamma, and 3-way fusion for B6) on val months 1–4 (Section 9.4)."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if store is None:
+        store = PrecomputedStore.load(m3_config.paths.processed_dir)
+    m4_cfg, tuning_report, _ = _tune_stage3_variant(
+        m3_config, grid_path, snapshots_dir, store, variant="bm25"
+    )
     (output_dir / "milestone4_tuning.json").write_text(json.dumps(tuning_report, indent=2), encoding="utf-8")
     return m4_cfg, tuning_report
+
+
+def select_text_variant(
+    per_query_by_variant: dict[str, np.ndarray],
+    n_bootstrap: int,
+    alpha: float,
+    seed: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Pick the simplest variant whose NDCG@10 is within the bootstrap CI of the best (Section 9.4).
+
+    `per_query_by_variant` must be ordered from simplest to most complex.
+    """
+    means = {v: float(s.mean()) if s.size else 0.0 for v, s in per_query_by_variant.items()}
+    best = max(means, key=lambda v: means[v])  # ties go to the simpler (earlier) variant
+    selected: str | None = None
+    rows: list[dict[str, Any]] = []
+    for variant, scores in per_query_by_variant.items():
+        delta, lo, hi = paired_bootstrap_ci(
+            per_query_by_variant[best], scores, n_samples=n_bootstrap, alpha=alpha, seed=seed
+        )
+        if selected is None and (variant == best or lo <= 0.0):
+            selected = variant
+        rows.append(
+            {
+                "variant": variant,
+                "ndcg_at_10": means[variant],
+                "best_variant": best,
+                "best_minus_this": delta,
+                "ci_low": lo,
+                "ci_high": hi,
+            }
+        )
+    assert selected is not None
+    return selected, rows
+
+
+def run_milestone6_tuning(
+    m3_config: ExperimentConfig,
+    grid_path: Path,
+    snapshots_dir: Path,
+    output_dir: Path,
+    store: PrecomputedStore | None = None,
+) -> tuple[ExperimentConfig, dict[str, ExperimentConfig], dict[str, Any]]:
+    """Tune Stage 3 for every text variant on val months 1–4 and select one (Sections 6, 9.4).
+
+    Returns `(selected_config, tuned_config_per_variant, report)`. A bare `hybrid` in the grid
+    expands to one hybrid per dense encoder.
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    processed_dir = m3_config.paths.processed_dir
+    if store is None:
+        store = PrecomputedStore.load(processed_dir)
+    with Path(grid_path).open("r", encoding="utf-8") as fh:
+        grid: dict[str, Any] = yaml.safe_load(fh) or {}
+    requested = grid.get("stage_3_text_and_fusion", {}).get("retrieval_variant", ["bm25"])
+    variants: list[str] = []
+    for name in requested:
+        variants += [f"hybrid_{key}" for key in DENSE_MODELS] if name == "hybrid" else [str(name)]
+
+    # Simplest first: BM25, then dense, then hybrid (grid order within each kind)
+    variants.sort(key=lambda v: ("bm25", "dense", "hybrid").index(v.split("_")[0]))
+    # Fail on a missing or stale artifact before starting the slow grids
+    for variant in variants:
+        load_configured_dense_embeddings(
+            replace(m3_config, retrieval=replace(m3_config.retrieval, variant=variant)), processed_dir, store
+        )
+
+    configs: dict[str, ExperimentConfig] = {}
+    reports: dict[str, dict[str, Any]] = {}
+    per_query: dict[str, np.ndarray] = {}
+    for variant in variants:
+        configs[variant], reports[variant], per_query[variant] = _tune_stage3_variant(
+            m3_config, grid_path, snapshots_dir, store, variant=variant
+        )
+        print(f"      {variant:<18s} NDCG@10 (months 1-4) = {per_query[variant].mean():.4f}", flush=True)
+
+    selected, comparison = select_text_variant(
+        per_query,
+        n_bootstrap=m3_config.evaluation.bootstrap_samples,
+        alpha=m3_config.evaluation.alpha,
+        seed=m3_config.evaluation.random_seed,
+    )
+    report = {"selected_variant": selected, "variant_comparison": comparison, "variants": reports}
+    (output_dir / "milestone6_tuning.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return configs[selected], configs, report
+
+
+def run_milestone6_validation(
+    selected_config: ExperimentConfig,
+    variant_configs: dict[str, ExperimentConfig],
+    m3_b5_fusion: tuple[str, dict[str, float]],
+    snapshots_dir: Path,
+    output_dir: Path,
+    store: PrecomputedStore | None = None,
+) -> dict[str, Any]:
+    """Run the B0–B6 validation for the selected variant, plus every variant's B6 on months 5–6.
+
+    The months 5–6 variant table is an overfitting check only; the selection is already made.
+    """
+    processed_dir = selected_config.paths.processed_dir
+    if store is None:
+        store = PrecomputedStore.load(processed_dir)
+    check_batches = load_eval_queries_by_month(
+        processed_dir / "eval_queries.parquet",
+        processed_dir / "labels.parquet",
+        store.tag_to_idx,
+        selected_config.splits.val_check_start,
+        selected_config.splits.val_check_end,
+        require_useful=True,
+    )
+    variant_check = {
+        variant: evaluate_systems_on_batches(
+            check_batches, cfg, store, processed_dir, snapshots_dir, systems=("B6_text_sim", "B6")
+        )["systems"]
+        for variant, cfg in variant_configs.items()
+    }
+    return run_milestone4_validation(
+        selected_config,
+        m3_b5_fusion,
+        snapshots_dir,
+        output_dir,
+        store=store,
+        report_name="milestone6_val_evaluation.json",
+        extra_report={"variants_val_check_months_5_6": variant_check},
+    )
 
 
 def benchmark_online_b6_latency(
@@ -2329,7 +2488,9 @@ def benchmark_online_b6_latency(
     question_bm25_texts: list[str] | None = None,
     max_queries: int = 256,
 ) -> dict[str, Any]:
-    """Measure demo/online single-query B6 latency (BM25 + online question-seeded PPR + TextSim).
+    """Measure demo/online single-query B6 latency (retrieval + online question-seeded PPR + TextSim).
+
+    Dense variants look up precomputed query vectors, so their timing excludes query encoding.
 
     Also verifies exact numerical equivalence between online question-seeded PPR (`compose_online_ppr`)
     and batched `score_b6_ppr_with_text`.
@@ -2352,12 +2513,12 @@ def benchmark_online_b6_latency(
         unweighted=False,
         use_cache=True,
     )
-    bm25_idx = build_or_load_bm25_snapshot(
+    retriever = build_text_retriever(
         month=batch.month,
+        config=config,
         processed_dir=processed_dir,
         snapshots_dir=snapshots_dir,
         store=store,
-        snapshot=snap,
         question_bm25_texts=question_bm25_texts,
         use_cache=True,
     )
@@ -2384,7 +2545,8 @@ def benchmark_online_b6_latency(
 
     # Batched reference for exact numerical verification (capped at max_queries to keep RAM bounded)
     sample_texts = batch.bm25_texts[:n_queries]
-    ret_idx_b, ret_sc_b = retrieve_bm25_batch(bm25_idx, sample_texts, top_k=config.retrieval.top_k)
+    sample_qids = batch.question_ids[:n_queries]
+    ret_idx_b, ret_sc_b = retriever.retrieve(sample_texts, sample_qids, top_k=config.retrieval.top_k)
     batched_ppr = score_b6_ppr_with_text(
         pi_matrix=pi_mat,
         retrieved_q_indices=ret_idx_b,
@@ -2398,14 +2560,16 @@ def benchmark_online_b6_latency(
     )
 
     gamma = float(config.retrieval.seed_gamma)
-    online_bm25_ms = np.empty(n_queries, dtype=np.float64)
+    online_retrieval_ms = np.empty(n_queries, dtype=np.float64)
     online_ppr_ms = np.empty(n_queries, dtype=np.float64)
     online_total_ms = np.empty(n_queries, dtype=np.float64)
     online_ppr_pool = np.empty((n_queries, len(pool_idx)), dtype=np.float64)
 
     for i in range(n_queries):
         t0 = time.perf_counter()
-        q_idx_1, q_sc_1 = retrieve_bm25_batch(bm25_idx, [sample_texts[i]], top_k=config.retrieval.top_k)
+        q_idx_1, q_sc_1 = retriever.retrieve(
+            [sample_texts[i]], sample_qids[i : i + 1], top_k=config.retrieval.top_k
+        )
         t1 = time.perf_counter()
 
         row = pi_mat.getrow(i)
@@ -2440,7 +2604,7 @@ def benchmark_online_b6_latency(
         _ = score_b6_text_sim(q_idx_1, q_sc_1, qu_qtau, pool_idx)
         t3 = time.perf_counter()
 
-        online_bm25_ms[i] = (t1 - t0) * 1000.0
+        online_retrieval_ms[i] = (t1 - t0) * 1000.0
         online_ppr_ms[i] = (t2 - t1) * 1000.0
         online_total_ms[i] = (t3 - t0) * 1000.0
 
@@ -2452,10 +2616,11 @@ def benchmark_online_b6_latency(
     return {
         "month": batch.month,
         "num_queries": int(n_queries),
-        "bm25_num_docs": int(bm25_idx.num_docs),
+        "retrieval_variant": config.retrieval.variant,
+        "corpus_num_docs": int(retriever.num_docs),
         "top_k": int(config.retrieval.top_k),
         "seed_gamma": gamma,
-        "online_bm25_ms": summarize_latency_ms(online_bm25_ms),
+        "online_retrieval_ms": summarize_latency_ms(online_retrieval_ms),
         "online_ppr_with_qseeds_ms": summarize_latency_ms(online_ppr_ms),
         "online_b6_total_ms": summarize_latency_ms(online_total_ms),
         "max_abs_diff_online_vs_batched_ppr": max_diff,
@@ -2468,6 +2633,8 @@ def run_milestone4_validation(
     snapshots_dir: Path,
     output_dir: Path,
     store: PrecomputedStore | None = None,
+    report_name: str = "milestone4_val_evaluation.json",
+    extra_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate B0–B6 on validation months 5–6 & 1–6, test H1–H4 (Holm), and measure online B6 latency."""
     output_dir = Path(output_dir)
@@ -2618,6 +2785,7 @@ def run_milestone4_validation(
         "val_check_months_5_6": val_check_report,
         "val_all_months_1_6": val_all_report,
         "online_b6_latency_benchmark": latency_report,
+        **(extra_report or {}),
     }
-    (output_dir / "milestone4_val_evaluation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (output_dir / report_name).write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report

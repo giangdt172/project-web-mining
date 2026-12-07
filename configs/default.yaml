@@ -54,7 +54,7 @@ graph:
   include_asker_answerer: false
 
 retrieval:
-  variant: "bm25"             # "bm25", "dense", or "hybrid"
+  variant: "bm25"             # "bm25", "dense[_minilm|_bge_small]" or "hybrid[_minilm|_bge_small]"
   dense_model: "sentence-transformers/all-MiniLM-L6-v2"
   top_k: 50                   # K
   seed_gamma: 0.4             # γ (question-seed weight in PPR restart)
