@@ -53,6 +53,7 @@ uv sync --all-extras
 5. `scripts/05_evaluate_test.py` — Single-touch frozen evaluation on main test (pre-Nov 2022) and distribution-shift test, with H1–H4 significance tests.
 6. `scripts/06_run_ablations_and_analyses.py` — Ablations, segment breakdowns, responded-vs-useful analysis, load concentration, and latency benchmarks.
 7. `scripts/07_visualize_graphs.py` — Visualize the cached heterogeneous transition graph (static PNG + interactive HTML). See [Graph Visualizations](#graph-visualizations).
+8. `scripts/08_train_ltr.py` — Train B7 (LightGBM LambdaRank + availability features) on validation months 1–4 and adopt or reject it against linear fusion on months 5–6. Needs `uv sync --extra dev --extra ltr`; see [milestone 7](docs/milestone_7_implementation.md).
 
 ## Dataset Embeddings on Kaggle
 
