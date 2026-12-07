@@ -23,6 +23,7 @@ from so_expert_rec.models.fusion import (
     make_tie_break_keys,
     normalize_component_scores,
     rank_candidates_with_tie_break,
+    rank_sparse_candidates_top_k,
 )
 
 
@@ -82,6 +83,25 @@ def test_tie_breaking_is_deterministic_and_shared_across_systems() -> None:
     fast_ranked = rank_candidates_with_tie_break(big_scores, big_askers, big_keys, top_k=k)
     full_ranked = rank_candidates_with_tie_break(big_scores, big_askers, big_keys, top_k=None)[:, :k]
     assert np.array_equal(fast_ranked, full_ranked)
+
+    # Sparse exact top-k must match dense lexsort bit-for-bit across distinct, tied, sparse (<k), and zero rows
+    from scipy import sparse
+
+    sparse_mat = np.zeros((6, 120), dtype=np.float64)
+    sparse_mat[0, :20] = np.linspace(0.1, 2.0, 20)                # >=k distinct positives
+    sparse_mat[1, :15] = rng.choice([0.5, 1.0, 1.5], size=15)     # >=k tied positives
+    sparse_mat[2, [3, 10, 42]] = [2.5, 1.0, 1.0]                  # <k positives + tied positives + zero fill
+    # row 3: all zeros
+    sparse_mat[4, :12] = np.linspace(1.0, 12.0, 12)               # asker is highest scorer (col 11)
+    sparse_mat[5, [0, 5]] = [1.0, 2.0]                            # asker is a zero-score user
+    s_qids = np.array([501, 502, 503, 504, 505, 506], dtype=np.int64)
+    s_askers = np.array([-1, 4, 3, 17, 11, 22], dtype=np.int64)
+    s_keys = make_tie_break_keys(s_qids, num_pool_users=120, seed=42)
+    dense_ref = rank_candidates_with_tie_break(sparse_mat, s_askers, s_keys, top_k=10)
+    sparse_got = rank_sparse_candidates_top_k(
+        sparse.csr_matrix(sparse_mat), s_askers, s_qids, num_pool_users=120, tie_break_seed=42, top_k=10
+    )
+    assert np.array_equal(sparse_got, dense_ref)
 
 
 def test_graded_ndcg_gini_and_holm_correction() -> None:

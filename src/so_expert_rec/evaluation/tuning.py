@@ -28,7 +28,8 @@ from so_expert_rec.evaluation.significance import (
     compare_systems_paired,
     paired_bootstrap_ci,
 )
-from so_expert_rec.features.expertise import build_query_tag_weights
+from so_expert_rec.features.expertise import build_query_tag_weights, compute_snapshot_tag_idf
+from so_expert_rec.features.quality import compute_answer_quality, compute_snapshot_answer_scores
 from so_expert_rec.features.snapshot import (
     MonthlySnapshot,
     PrecomputedStore,
@@ -38,6 +39,7 @@ from so_expert_rec.features.snapshot import (
     build_or_load_snapshot,
     build_recent_tag_counts,
     build_snapshot_question_user_qtau,
+    compute_user_last_answer_day,
     load_question_bm25_texts,
     month_start_day,
     month_start_ts,
@@ -65,6 +67,7 @@ from so_expert_rec.models.fusion import (
     make_tie_break_keys,
     normalize_component_scores,
     rank_candidates_with_tie_break,
+    rank_sparse_candidates_top_k,
 )
 from so_expert_rec.retrieval.bm25 import BM25SnapshotIndex, retrieve_bm25_batch
 
@@ -804,13 +807,142 @@ def run_staged_tuning(
 
     cfg = replace(base_config, candidates=replace(base_config.candidates, activity_window_days=chosen_w))
 
-    # --- Stage 1: Quality table (B3) full grid ---
+    # --- Stage 1: Quality table (B3) full grid (fast factorized in-memory sparse sweep) ---
     s1 = grid.get("stage_1_quality_table", {})
     eps_vals = [float(x) for x in s1.get("epsilon", [0.05, 0.1, 0.5])]
     beta_vals = [float(x) for x in s1.get("beta", [0.0, 0.5, 1.0, 2.0])]
     tau_vals = [None if x is None else float(x) for x in s1.get("tau_days", [90.0, 180.0, 365.0, None])]
     m_vals = [float(x) for x in s1.get("smoothing_m", [2.0, 5.0, 10.0])]
     var_vals = [str(x) for x in s1.get("expertise_variant", ["E_sum", "E_prod"])]
+
+    # Precompute month-level invariants ONCE (votes, acceptances, age, pool, pi_mat)
+    num_users = len(store.user_ids)
+    num_tags = len(store.tags)
+    s1_months: list[dict[str, Any]] = []
+    for batch in val_tune_batches:
+        snap_day = month_start_day(batch.month)
+        snap_ts = month_start_ts(batch.month)
+        q_end = int(np.searchsorted(store.question_days, snap_day, side="left"))
+        if q_end > 0:
+            tag_df = np.asarray(store.qt_matrix[:q_end].sum(axis=0)).ravel().astype(np.float64)
+        else:
+            tag_df = np.zeros(num_tags, dtype=np.float64)
+        tag_idf = compute_snapshot_tag_idf(tag_df, q_end, num_tags)
+
+        ans_idx, score_m, accepted_m = compute_snapshot_answer_scores(
+            cumulative_votes=store.cum_votes,
+            snapshot_day=snap_day,
+            vote_horizon_days=cfg.labels.vote_horizon_days,
+            cap_vote_horizon=cfg.quality.cap_vote_horizon,
+        )
+        n_ans = len(ans_idx)
+        if n_ans > 0:
+            age_days = np.maximum(0.0, (snap_ts - store.cum_votes.answer_ts[:n_ans]) / 86400.0)
+            ans_users = store.answer_user_idx[:n_ans]
+            ans_days = store.cum_votes.answer_days[:n_ans]
+            at_w = store.at_weights[:n_ans]
+        else:
+            age_days = np.empty(0, dtype=np.float64)
+            ans_users = np.empty(0, dtype=np.int32)
+            ans_days = np.empty(0, dtype=np.int32)
+            at_w = store.at_weights[:0]
+
+        last_day = compute_user_last_answer_day(ans_users, ans_days, num_users)
+        pool_idx = build_shared_candidate_pool(last_day, snap_day, activity_window_days=cfg.candidates.activity_window_days)
+        pool_uids = store.user_ids[pool_idx]
+        pool_uid_to_pos = {int(uid): pos for pos, uid in enumerate(pool_uids)}
+        asker_pos = np.asarray(
+            [pool_uid_to_pos.get(int(a), -1) if a is not None else -1 for a in batch.asker_ids],
+            dtype=np.int64,
+        )
+        pi_mat = build_query_tag_weights(
+            batch.query_tag_matrix,
+            tag_idf,
+            uniform=cfg.graph.uniform_tag_weights,
+        )
+        # Build (|A| x |pool|) indicator directly without allocating full (|A| x |U|)
+        if n_ans > 0 and len(pool_idx) > 0:
+            user_to_pool = np.full(num_users, -1, dtype=np.int32)
+            user_to_pool[pool_idx] = np.arange(len(pool_idx), dtype=np.int32)
+            ans_pool_pos = user_to_pool[ans_users]
+            in_pool = ans_pool_pos >= 0
+            ans_to_pool = sparse.csr_matrix(
+                (
+                    np.ones(int(np.sum(in_pool)), dtype=np.float64),
+                    (np.flatnonzero(in_pool).astype(np.int64), ans_pool_pos[in_pool].astype(np.int64)),
+                ),
+                shape=(n_ans, len(pool_idx)),
+            )
+        else:
+            ans_to_pool = sparse.csr_matrix((n_ans, len(pool_idx)), dtype=np.float64)
+        s1_months.append(
+            {
+                "month": batch.month,
+                "snap_day": snap_day,
+                "snap_ts": snap_ts,
+                "qids": batch.question_ids,
+                "gt": batch.useful_ground_truth,
+                "score_m": score_m,
+                "accepted_m": accepted_m,
+                "age_days": age_days,
+                "at_w": at_w,
+                "ans_to_pool": ans_to_pool,
+                "pool_idx": pool_idx,
+                "pool_uids": pool_uids,
+                "asker_pos": asker_pos,
+                "pi_mat": pi_mat,
+            }
+        )
+
+    def _eval_sparse_tag_pool_mats(
+        mats_by_month: list[sparse.csr_matrix],
+    ) -> tuple[float, float, float, np.ndarray]:
+        ndcg_all: list[np.ndarray] = []
+        rec10_all: list[np.ndarray] = []
+        mrr10_all: list[np.ndarray] = []
+        for md, mat_pool in zip(s1_months, mats_by_month):
+            n_pool = len(md["pool_uids"])
+            k_top = min(10, n_pool)
+            if k_top > 0:
+                score_csr = (md["pi_mat"] @ mat_pool).tocsr()
+                ranked_pos = rank_sparse_candidates_top_k(
+                    score_csr=score_csr,
+                    asker_pool_positions=md["asker_pos"],
+                    question_ids=md["qids"],
+                    num_pool_users=n_pool,
+                    tie_break_seed=cfg.fusion.tie_break_seed,
+                    top_k=k_top,
+                )
+                ranked_uids = md["pool_uids"][ranked_pos]
+            else:
+                ranked_uids = np.empty((len(md["gt"]), 0), dtype=np.int64)
+            m_dict = evaluate_ranked_user_ids(ranked_uids, md["gt"], k_ndcg=10, k_recall=(5, 10), k_mrr=10)
+            ndcg_all.append(m_dict["ndcg@10"])
+            rec10_all.append(m_dict["recall@10"])
+            mrr10_all.append(m_dict["mrr@10"])
+        per_q = np.concatenate(ndcg_all) if ndcg_all else np.empty(0, dtype=np.float64)
+        return (
+            float(per_q.mean()) if per_q.size else 0.0,
+            float(np.concatenate(rec10_all).mean()) if rec10_all else 0.0,
+            float(np.concatenate(mrr10_all).mean()) if mrr10_all else 0.0,
+            per_q,
+        )
+
+    def _build_e_prod_pool(
+        e_sum_pool: sparse.csr_matrix,
+        n_tau_pool: sparse.csr_matrix,
+        mu_t: np.ndarray,
+        m_val: float,
+        row_idx: np.ndarray,
+        e_vals: np.ndarray,
+    ) -> sparse.csr_matrix:
+        e_prod = n_tau_pool.copy()
+        if e_prod.nnz > 0:
+            n_vals = e_prod.data
+            e_bar = (e_vals + m_val * mu_t[row_idx]) / (n_vals + m_val)
+            e_prod.data = e_bar * np.log1p(n_vals)
+            e_prod.eliminate_zeros()
+        return e_prod
 
     stage1_trials: list[dict[str, Any]] = []
     best_cfg = cfg
@@ -823,44 +955,156 @@ def run_staged_tuning(
     default_per_q = default_eval["per_query"]["B3"]["ndcg@10"]
     default_ndcg = default_eval["systems"]["B3"]["ndcg_at_10"]
 
-    stage1_combos = list(itertools.product(eps_vals, beta_vals, tau_vals, m_vals))
-    total_s1 = len(stage1_combos) * len(var_vals)
+    total_s1 = len(eps_vals) * len(beta_vals) * len(tau_vals) * len(m_vals) * len(var_vals)
     done_s1 = 0
-    print(f"      Stage 0 done (W={chosen_w}d). Running Stage 1 ({total_s1} trials)...", flush=True)
-    for eps, beta, tau, m_val in stage1_combos:
-        q_cfg = replace(cfg.quality, epsilon=eps, beta=beta, tau_days=tau, smoothing_m=m_val)
-        cand_base = replace(cfg, quality=q_cfg)
-        for variant in var_vals:
-            cand_cfg = replace(cand_base, quality=replace(q_cfg, expertise_variant=variant))
-            ev = evaluate_b0_to_b3_on_batches(
-                val_tune_batches,
-                cand_cfg,
-                store,
-                processed_dir,
-                snapshots_dir,
-                systems=("B3",),
-                use_snapshot_cache=True,
-            )
-            done_s1 += 1
-            if done_s1 % 24 == 0 or done_s1 == total_s1:
-                print(f"      Stage 1 progress: {done_s1}/{total_s1} (best NDCG@10={max(best_ndcg, 0.0):.4f})", flush=True)
-            ndcg = float(ev["systems"]["B3"]["ndcg_at_10"])
-            stage1_trials.append(
+    print(f"      Stage 0 done (W={chosen_w}d). Running fast sparse Stage 1 ({total_s1} trials)...", flush=True)
+
+    for tau in tau_vals:
+        # 1. Compute w_tau, n_tau (full for mu_t, pool-sliced for scoring) ONCE per tau
+        tau_month_cache: list[dict[str, Any]] = []
+        for md in s1_months:
+            n_ans = len(md["age_days"])
+            if n_ans > 0:
+                w_tau = np.ones(n_ans, dtype=np.float64) if tau is None else np.exp(-md["age_days"] / float(tau))
+                w_t = sparse.diags(w_tau) @ md["at_w"]
+                tag_n_totals = np.asarray(w_t.sum(axis=0)).ravel()
+                n_tau_pool = (w_t.T @ md["ans_to_pool"]).tocsr()
+                n_tau_pool.sum_duplicates()
+                n_tau_pool.eliminate_zeros()
+            else:
+                w_tau = np.empty(0, dtype=np.float64)
+                tag_n_totals = np.zeros(num_tags, dtype=np.float64)
+                n_tau_pool = sparse.csr_matrix((num_tags, len(md["pool_idx"])), dtype=np.float64)
+
+            row_nnz = np.diff(n_tau_pool.indptr)
+            row_idx = np.repeat(np.arange(num_tags, dtype=np.int64), row_nnz) if n_tau_pool.nnz > 0 else np.empty(0, dtype=np.int64)
+            col_idx = n_tau_pool.indices if n_tau_pool.nnz > 0 else np.empty(0, dtype=np.int64)
+            tau_month_cache.append(
                 {
-                    "epsilon": eps,
-                    "beta": beta,
-                    "tau_days": tau,
-                    "smoothing_m": m_val,
-                    "expertise_variant": variant,
-                    "ndcg_at_10": ndcg,
-                    "recall_at_10": float(ev["systems"]["B3"]["recall_at_10"]),
-                    "mrr_at_10": float(ev["systems"]["B3"]["mrr_at_10"]),
+                    "w_tau": w_tau,
+                    "tag_n_totals": tag_n_totals,
+                    "n_tau_pool": n_tau_pool,
+                    "row_idx": row_idx,
+                    "col_idx": col_idx,
                 }
             )
-            if ndcg > best_ndcg:
-                best_ndcg = ndcg
-                best_cfg = cand_cfg
-                best_per_q = ev["per_query"]["B3"]["ndcg@10"]
+
+        for eps, beta in itertools.product(eps_vals, beta_vals):
+            # 2. Compute e_sum_pool and tag prior mu_t ONCE per (tau, eps, beta)
+            e_sum_pools: list[sparse.csr_matrix] = []
+            mu_ts: list[np.ndarray] = []
+            e_vals_list: list[np.ndarray] = []
+            for md, tc in zip(s1_months, tau_month_cache):
+                n_ans = len(md["age_days"])
+                if n_ans > 0:
+                    _, _, q_tau = compute_answer_quality(
+                        score_m=md["score_m"],
+                        accepted_m=md["accepted_m"],
+                        answer_age_days=md["age_days"],
+                        epsilon=eps,
+                        beta=beta,
+                        tau_days=tau,
+                    )
+                    w_q = sparse.diags(q_tau) @ md["at_w"]
+                    # tag_e_totals = sum_u E_sum(u, t) = sum_a w_{a,t} * q_tau(a) (no full-user multiply needed!)
+                    tag_e_totals = np.asarray(w_q.sum(axis=0)).ravel()
+                    mu_t = np.divide(
+                        tag_e_totals,
+                        tc["tag_n_totals"],
+                        out=np.zeros(num_tags, dtype=np.float64),
+                        where=tc["tag_n_totals"] > 0,
+                    )
+                    e_sum_pool = (w_q.T @ md["ans_to_pool"]).tocsr()
+                    e_sum_pool.sum_duplicates()
+                    e_sum_pool.eliminate_zeros()
+                else:
+                    mu_t = np.zeros(num_tags, dtype=np.float64)
+                    e_sum_pool = sparse.csr_matrix((num_tags, len(md["pool_idx"])), dtype=np.float64)
+
+                e_vals = (
+                    np.asarray(e_sum_pool[tc["row_idx"], tc["col_idx"]]).ravel()
+                    if tc["n_tau_pool"].nnz > 0
+                    else np.empty(0, dtype=np.float64)
+                )
+                e_sum_pools.append(e_sum_pool)
+                mu_ts.append(mu_t)
+                e_vals_list.append(e_vals)
+
+            # 3. Evaluate E_sum ONCE (independent of smoothing_m!)
+            if "E_sum" in var_vals:
+                ndcg_s, rec10_s, mrr10_s, per_q_s = _eval_sparse_tag_pool_mats(e_sum_pools)
+                for m_val in m_vals:
+                    cand_cfg = replace(
+                        cfg,
+                        quality=replace(
+                            cfg.quality,
+                            epsilon=eps,
+                            beta=beta,
+                            tau_days=tau,
+                            smoothing_m=m_val,
+                            expertise_variant="E_sum",
+                        ),
+                    )
+                    stage1_trials.append(
+                        {
+                            "epsilon": eps,
+                            "beta": beta,
+                            "tau_days": tau,
+                            "smoothing_m": m_val,
+                            "expertise_variant": "E_sum",
+                            "ndcg_at_10": ndcg_s,
+                            "recall_at_10": rec10_s,
+                            "mrr_at_10": mrr10_s,
+                        }
+                    )
+                    if ndcg_s > best_ndcg:
+                        best_ndcg = ndcg_s
+                        best_cfg = cand_cfg
+                        best_per_q = per_q_s
+                    done_s1 += 1
+
+            # 4. Evaluate E_prod for each smoothing_m (fast elementwise update on CSR data)
+            if "E_prod" in var_vals:
+                for m_val in m_vals:
+                    e_prod_pools = [
+                        _build_e_prod_pool(es, tc["n_tau_pool"], mt, m_val, tc["row_idx"], ev_a)
+                        for es, tc, mt, ev_a in zip(e_sum_pools, tau_month_cache, mu_ts, e_vals_list)
+                    ]
+                    ndcg_p, rec10_p, mrr10_p, per_q_p = _eval_sparse_tag_pool_mats(e_prod_pools)
+                    cand_cfg = replace(
+                        cfg,
+                        quality=replace(
+                            cfg.quality,
+                            epsilon=eps,
+                            beta=beta,
+                            tau_days=tau,
+                            smoothing_m=m_val,
+                            expertise_variant="E_prod",
+                        ),
+                    )
+                    stage1_trials.append(
+                        {
+                            "epsilon": eps,
+                            "beta": beta,
+                            "tau_days": tau,
+                            "smoothing_m": m_val,
+                            "expertise_variant": "E_prod",
+                            "ndcg_at_10": ndcg_p,
+                            "recall_at_10": rec10_p,
+                            "mrr_at_10": mrr10_p,
+                        }
+                    )
+                    if ndcg_p > best_ndcg:
+                        best_ndcg = ndcg_p
+                        best_cfg = cand_cfg
+                        best_per_q = per_q_p
+                    done_s1 += 1
+
+            if done_s1 % 24 == 0 or done_s1 == total_s1:
+                print(
+                    f"      Stage 1 progress: {done_s1}/{total_s1} (best NDCG@10={max(best_ndcg, 0.0):.4f})",
+                    flush=True,
+                )
 
     delta, ci_lo, ci_hi = paired_bootstrap_ci(
         best_per_q,
@@ -873,7 +1117,7 @@ def run_staged_tuning(
     if adopted_tuned_b3:
         cfg = best_cfg
 
-    # --- Stage 1b: Equal tuning effort for baselines (B0 window & B2 tau) ---
+    # --- Stage 1b: Equal tuning effort for baselines (B0 window & B2 tau, fast sparse) ---
     s1b = grid.get("stage_1b_baselines", {})
     b0_grid = [int(x) for x in s1b.get("b0_window_days", [30, 90, 180])]
     b2_grid = [None if x is None else float(x) for x in s1b.get("b2_tau_days", [90.0, 180.0, 365.0, None])]
@@ -882,11 +1126,13 @@ def run_staged_tuning(
     best_b0_w = cfg.baselines.b0_window_days
     best_b0_ndcg = -1.0
     for w_b0 in b0_grid:
-        c0 = replace(cfg, baselines=replace(cfg.baselines, b0_window_days=w_b0))
-        ev0 = evaluate_b0_to_b3_on_batches(
-            val_tune_batches, c0, store, processed_dir, snapshots_dir, systems=("B0",), use_snapshot_cache=True
-        )
-        ndcg0 = float(ev0["systems"]["B0"]["ndcg_at_10"])
+        b0_mats = [
+            build_recent_tag_counts(store, md["snap_day"], window_days=w_b0).tocsc()[:, md["pool_idx"]].tocsr()
+            if len(md["pool_idx"]) > 0
+            else sparse.csr_matrix((num_tags, 0), dtype=np.float64)
+            for md in s1_months
+        ]
+        ndcg0, _, _, _ = _eval_sparse_tag_pool_mats(b0_mats)
         b0_trials.append({"b0_window_days": w_b0, "ndcg_at_10": ndcg0})
         if ndcg0 > best_b0_ndcg:
             best_b0_ndcg = ndcg0
@@ -896,11 +1142,15 @@ def run_staged_tuning(
     best_b2_tau = cfg.baselines.b2_tau_days
     best_b2_ndcg = -1.0
     for tau_b2 in b2_grid:
-        c2 = replace(cfg, baselines=replace(cfg.baselines, b2_tau_days=tau_b2))
-        ev2 = evaluate_b0_to_b3_on_batches(
-            val_tune_batches, c2, store, processed_dir, snapshots_dir, systems=("B2",), use_snapshot_cache=True
-        )
-        ndcg2 = float(ev2["systems"]["B2"]["ndcg_at_10"])
+        b2_mats = [
+            build_decayed_activity_matrix(store, md["snap_day"], md["snap_ts"], tau_days=tau_b2)
+            .tocsc()[:, md["pool_idx"]]
+            .tocsr()
+            if len(md["pool_idx"]) > 0
+            else sparse.csr_matrix((num_tags, 0), dtype=np.float64)
+            for md in s1_months
+        ]
+        ndcg2, _, _, _ = _eval_sparse_tag_pool_mats(b2_mats)
         b2_trials.append({"b2_tau_days": tau_b2, "ndcg_at_10": ndcg2})
         if ndcg2 > best_b2_ndcg:
             best_b2_ndcg = ndcg2
