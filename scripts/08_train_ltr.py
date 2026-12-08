@@ -72,6 +72,18 @@ def main() -> None:
     parser.add_argument(
         "--cv-only", action="store_true", help="Stop before months 5-6 and write nothing."
     )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=256,
+        help="Query chunk size for bounded-memory B7 feature construction and scoring.",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Optional parent directory for temporary memmap feature caches (default: <reports_dir>/tables).",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -83,7 +95,16 @@ def main() -> None:
     b5 = resolve_b5_fusion_reference(cfg, load_config(b5_path) if b5_path else None)
     out = cfg.paths.reports_dir / "tables"
     print(f"Config: {args.config} | B5 fusion: {b5[0]} {b5[1]}")
-    _print_summary(run_milestone7(cfg, b5, out, cv_only=args.cv_only))
+    _print_summary(
+        run_milestone7(
+            cfg,
+            b5,
+            out,
+            cv_only=args.cv_only,
+            query_chunk_size=args.chunk_size,
+            cache_dir=args.cache_dir,
+        )
+    )
     if not args.cv_only:
         print(f"Wrote {out / 'milestone7_ltr.json'}")
     print(f"Done in {time.perf_counter() - t0:.1f}s.")

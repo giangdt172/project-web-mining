@@ -14,6 +14,7 @@ from so_expert_rec.evaluation.analysis import (
     run_frozen_test_evaluation,
 )
 from so_expert_rec.features.snapshot import PrecomputedStore
+from so_expert_rec.models.ltr import load_b7_artifact
 
 
 def _print_split_report(sec: dict[str, Any], title: str) -> None:
@@ -58,17 +59,29 @@ def _print_split_report(sec: dict[str, Any], title: str) -> None:
 
     per_month = sec.get("per_month", [])
     if per_month:
-        print("\nPer-month trend (volume, pool, candidate recall, B3/B5/B6 NDCG@10):")
-        print(f"  {'Month':<8s} {'Q':>5s} {'Pool':>6s} {'CandRec':>8s} {'B3':>8s} {'B5':>8s} {'B6':>8s}")
+        has_b7 = any("B7" in rec["systems"] for rec in per_month)
+        if has_b7:
+            print("\nPer-month trend (volume, pool, candidate recall, B3/B5/B6/B7 NDCG@10):")
+            print(f"  {'Month':<8s} {'Q':>5s} {'Pool':>6s} {'CandRec':>8s} {'B3':>8s} {'B5':>8s} {'B6':>8s} {'B7':>8s}")
+        else:
+            print("\nPer-month trend (volume, pool, candidate recall, B3/B5/B6 NDCG@10):")
+            print(f"  {'Month':<8s} {'Q':>5s} {'Pool':>6s} {'CandRec':>8s} {'B3':>8s} {'B5':>8s} {'B6':>8s}")
         for rec in per_month:
             sm = rec["systems"]
             b3 = sm.get("B3", {}).get("ndcg_at_10", 0.0)
             b5 = sm.get("B5", {}).get("ndcg_at_10", 0.0)
             b6 = sm.get("B6", {}).get("ndcg_at_10", 0.0)
-            print(
-                f"  {rec['month']:<8s} {rec['num_queries']:5d} {rec['pool_size']:6d} "
-                f"{rec['candidate_recall']:7.2%} {b3:8.4f} {b5:8.4f} {b6:8.4f}"
-            )
+            if has_b7:
+                b7 = sm.get("B7", {}).get("ndcg_at_10", 0.0)
+                print(
+                    f"  {rec['month']:<8s} {rec['num_queries']:5d} {rec['pool_size']:6d} "
+                    f"{rec['candidate_recall']:7.2%} {b3:8.4f} {b5:8.4f} {b6:8.4f} {b7:8.4f}"
+                )
+            else:
+                print(
+                    f"  {rec['month']:<8s} {rec['num_queries']:5d} {rec['pool_size']:6d} "
+                    f"{rec['candidate_recall']:7.2%} {b3:8.4f} {b5:8.4f} {b6:8.4f}"
+                )
 
 
 def main() -> None:
@@ -101,12 +114,25 @@ def main() -> None:
         action="store_true",
         help="Skip the online B6 per-query latency benchmark.",
     )
+    parser.add_argument(
+        "--b7-model",
+        type=Path,
+        default=None,
+        help="Optional Milestone 7 LightGBM model file (e.g. milestone7_b7_model.txt) to also evaluate B7.",
+    )
+    parser.add_argument(
+        "--b7-meta",
+        type=Path,
+        default=None,
+        help="Optional Milestone 7 metadata JSON (default: sibling milestone7_ltr.json next to --b7-model).",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
     frozen_cfg = load_config(args.config)
     b5_cfg = load_config(args.b5_config) if args.b5_config is not None else None
     b5_ref = resolve_b5_fusion_reference(frozen_cfg, b5_config=b5_cfg)
+    b7_art = load_b7_artifact(args.b7_model, args.b7_meta) if args.b7_model is not None else None
     out_dir = args.output_dir or (frozen_cfg.paths.reports_dir / "tables" / "test")
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -114,6 +140,8 @@ def main() -> None:
     store = PrecomputedStore.load(frozen_cfg.paths.processed_dir)
     print(f"Frozen B5 fusion reference: {b5_ref[0]} {b5_ref[1]}")
     print(f"Frozen B6 fusion config:    {frozen_cfg.fusion.method} {frozen_cfg.fusion.weights}")
+    if b7_art is not None:
+        print(f"Frozen B7 LTR artifact:     {args.b7_model} (base={b7_art.base}, iters={b7_art.iterations})")
 
     report = run_frozen_test_evaluation(
         frozen_config=frozen_cfg,
@@ -123,6 +151,7 @@ def main() -> None:
         b5_fusion_override=b5_ref,
         run_shift=not args.skip_shift,
         run_latency_benchmark=not args.skip_latency,
+        b7_artifact=b7_art,
     )
 
     _print_split_report(report["test_main"], "MAIN TEST (Pre-Nov-2022, Frozen Single-Touch)")
