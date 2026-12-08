@@ -23,6 +23,7 @@ from so_expert_rec.evaluation.tuning import (
     load_eval_queries_by_month,
 )
 from so_expert_rec.features.snapshot import PrecomputedStore, load_question_bm25_texts
+from so_expert_rec.models.ltr import load_b7_artifact
 
 
 def _split_bounds(cfg: ExperimentConfig, split: str) -> tuple[str, str]:
@@ -80,12 +81,25 @@ def main() -> None:
     parser.add_argument("--skip-segments", action="store_true")
     parser.add_argument("--skip-responded", action="store_true")
     parser.add_argument("--skip-latency", action="store_true")
+    parser.add_argument(
+        "--b7-model",
+        type=Path,
+        default=None,
+        help="Optional Milestone 7 LightGBM model file to include B7 in segment breakdowns.",
+    )
+    parser.add_argument(
+        "--b7-meta",
+        type=Path,
+        default=None,
+        help="Optional Milestone 7 metadata JSON (default: sibling milestone7_ltr.json).",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
     cfg = load_config(args.config)
     b5_cfg = load_config(args.b5_config) if args.b5_config is not None else None
     b5_ref = resolve_b5_fusion_reference(cfg, b5_config=b5_cfg)
+    b7_art = load_b7_artifact(args.b7_model, args.b7_meta) if args.b7_model is not None else None
     start_date, end_date = _split_bounds(cfg, args.split)
     out_dir = args.output_dir or (cfg.paths.reports_dir / "tables" / f"analyses_{args.split}")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -147,7 +161,11 @@ def main() -> None:
                 b4_damping=cfg.graph.damping,
             ),
         )
-        seg_systems = ("B0", "B2", "B3", "B4", "B4w", "B5", "B6")
+        seg_systems: tuple[str, ...] = ("B0", "B2", "B3", "B4", "B4w", "B5", "B6")
+        if b7_art is not None:
+            seg_systems = (*seg_systems, "B7")
+            if b7_art.b2_tau_days is None:
+                b7_art = replace(b7_art, b2_tau_days=cfg.baselines.b2_tau_days)
         q_bm25 = load_question_bm25_texts(processed_dir, store)
         ev = evaluate_systems_on_batches(
             batches,
@@ -159,6 +177,7 @@ def main() -> None:
             use_snapshot_cache=True,
             b5_fusion_override=b5_ref,
             question_bm25_texts=q_bm25,
+            b7_artifact=b7_art,
         )
         meta = build_query_segment_metadata(batches, store, label_mode="useful")
         seg_report = evaluate_segments(ev["per_query"], meta)

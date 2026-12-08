@@ -28,6 +28,10 @@ from so_expert_rec.evaluation.significance import (
     compare_systems_paired,
     paired_bootstrap_ci,
 )
+from so_expert_rec.features.availability import (
+    compute_days_since_last_answer,
+    compute_hour_of_week_share,
+)
 from so_expert_rec.features.expertise import build_query_tag_weights, compute_snapshot_tag_idf
 from so_expert_rec.features.quality import compute_answer_quality, compute_snapshot_answer_scores
 from so_expert_rec.features.snapshot import (
@@ -70,6 +74,7 @@ from so_expert_rec.models.fusion import (
     rank_candidates_with_tie_break,
     rank_sparse_candidates_top_k,
 )
+from so_expert_rec.models.ltr import B7Artifact, predict_b7_scores
 from so_expert_rec.retrieval.bm25 import BM25SnapshotIndex
 from so_expert_rec.retrieval.dense import DENSE_MODELS, parse_retrieval_variant
 from so_expert_rec.retrieval.text import TextRetriever
@@ -257,13 +262,25 @@ def evaluate_systems_on_batches(
     bm25_indices_by_month: dict[str, BM25SnapshotIndex] | None = None,
     question_bm25_texts: list[str] | None = None,
     query_chunk_size: int = 256,
+    b7_artifact: B7Artifact | None = None,
 ) -> dict[str, Any]:
-    """Evaluate ranking systems (B0–B6 + diagnostics) over monthly batches on the shared candidate pool.
+    """Evaluate ranking systems (B0–B7 + diagnostics) over monthly batches on the shared candidate pool.
 
-    Supported systems: `B0`, `B1`, `B2`, `B3`, `B4`, `B4w`, `B4w_1hop`, `B5`, `B6_ppr_text`, `B6_text_sim`, `B6`.
+    Supported systems: `B0`, `B1`, `B2`, `B3`, `B4`, `B4w`, `B4w_1hop`, `B5`, `B6_ppr_text`, `B6_text_sim`, `B6`, `B7`.
     Returns per-system aggregated `EvaluationSummary`, per-query metric arrays (for paired
     bootstrap / randomization tests), pool diagnostics, and per-month/per-query latencies.
     """
+    has_b7 = "B7" in systems
+    if has_b7:
+        if b7_artifact is None:
+            raise ValueError("System 'B7' requires b7_artifact.")
+        if config.graph.one_hop_only:
+            raise ValueError("B7 does not support the one_hop_only ablation.")
+        from so_expert_rec.evaluation.ltr_eval import (
+            assemble_b7_feature_matrix_chunk,
+            load_query_timestamps,
+        )
+
     per_sys_ndcg10: dict[str, list[np.ndarray]] = {s: [] for s in systems}
     per_sys_rec5: dict[str, list[np.ndarray]] = {s: [] for s in systems}
     per_sys_rec10: dict[str, list[np.ndarray]] = {s: [] for s in systems}
@@ -272,9 +289,9 @@ def evaluate_systems_on_batches(
     per_sys_batch_lat_ms: dict[str, list[float]] = {s: [] for s in systems}
     per_sys_query_lat_ms: dict[str, list[float]] = {s: [] for s in systems}
 
-    needs_weighted_graph = any(s in ("B4w", "B4w_1hop", "B5", "B6_ppr_text", "B6") for s in systems)
+    needs_weighted_graph = any(s in ("B4w", "B4w_1hop", "B5", "B6_ppr_text", "B6", "B7") for s in systems)
     needs_unweighted_graph = "B4" in systems
-    needs_text = any(s in ("B6_ppr_text", "B6_text_sim", "B6") for s in systems)
+    needs_text = any(s in ("B6_ppr_text", "B6_text_sim", "B6", "B7") for s in systems)
     b4_d = config.baselines.b4_damping if b4_damping_override is None else float(b4_damping_override)
     b5_method, b5_weights = (
         b5_fusion_override if b5_fusion_override is not None else (config.fusion.method, config.fusion.weights)
@@ -389,7 +406,7 @@ def evaluate_systems_on_batches(
 
         # Pre-build month-level sparse matrices once (tiny RAM) instead of per chunk
         recent_mat_sub: sparse.csr_matrix | None = None
-        if "B0" in systems:
+        if "B0" in systems or has_b7:
             recent_mat = build_recent_tag_counts(
                 store, snap.snapshot_day, window_days=config.baselines.b0_window_days
             )
@@ -408,8 +425,46 @@ def evaluate_systems_on_batches(
                 )
             n_tau_sub = n_tau_mat.tocsc()[:, pool_idx].tocsr() if len(pool_idx) > 0 else None
 
+        b7_n_tau_sub: sparse.csr_matrix | None = None
+        query_ts_month: np.ndarray | None = None
+        days_since_pool: np.ndarray | None = None
+        snap_ts_month = month_start_ts(batch.month)
+        if has_b7:
+            assert b7_artifact is not None
+            b7_tau = (
+                config.baselines.b2_tau_days
+                if b7_artifact.b2_tau_days is None
+                else b7_artifact.b2_tau_days
+            )
+            if "B2" in systems and b7_tau == config.baselines.b2_tau_days:
+                b7_n_tau_sub = n_tau_sub
+            elif b7_tau == config.quality.tau_days:
+                b7_n_tau_sub = (
+                    snap.expertise.n_tau.tocsc()[:, pool_idx].tocsr()
+                    if len(pool_idx) > 0
+                    else None
+                )
+            else:
+                b7_n_tau_mat = build_decayed_activity_matrix(
+                    store, snap.snapshot_day, snap_ts_month, tau_days=b7_tau
+                )
+                b7_n_tau_sub = (
+                    b7_n_tau_mat.tocsc()[:, pool_idx].tocsr()
+                    if len(pool_idx) > 0
+                    else None
+                )
+            query_ts_month = load_query_timestamps(
+                processed_dir / "eval_queries.parquet", batch.question_ids
+            )
+            days_since_pool = compute_days_since_last_answer(
+                store.answer_user_idx,
+                store.cum_votes.answer_ts,
+                len(store.user_ids),
+                snap_ts_month,
+            )[pool_idx]
+
         exp_mat_sub: sparse.csr_matrix | None = None
-        if any(s in ("B3", "B5", "B6") for s in systems):
+        if any(s in ("B3", "B5", "B6", "B7") for s in systems):
             exp_mat = (
                 snap.expertise.e_sum
                 if config.quality.expertise_variant == "E_sum"
@@ -645,6 +700,95 @@ def evaluate_systems_on_batches(
                     )
                     ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
                     elapsed_ms = b3_ms + ret_ms + ppr_ms + txt_ms + (time.perf_counter() - t_fuse) * 1000.0
+                elif sys_name == "B7":
+                    assert b7_artifact is not None
+                    assert query_ts_month is not None and days_since_pool is not None
+                    b3_s, b3_ms = _get_b3()
+                    b4w_s, b4w_ms = _get_b4w()
+                    r_idx_c, r_scores_c, ret_ms = _get_retrieval()
+                    b6_ppr_s, b6_ppr_ms = _get_b6_ppr_text()
+                    txt_s, txt_ms = _get_b6_text_sim()
+                    t_b7 = time.perf_counter()
+                    if c_n == 0 or len(pool_idx) == 0:
+                        raw_scores = np.empty((c_n, len(pool_idx)), dtype=np.float64)
+                    else:
+                        b0_s = (
+                            np.asarray((c_pi @ recent_mat_sub).toarray(), dtype=np.float64)
+                            if recent_mat_sub is not None
+                            else np.empty((c_n, len(pool_idx)), dtype=np.float64)
+                        )
+                        b1_s = score_b1_reputation_proxy(snap.user_reputation_proxy, c_n, pool_idx)
+                        b2_s = (
+                            np.asarray((c_pi @ b7_n_tau_sub).toarray(), dtype=np.float64)
+                            if b7_n_tau_sub is not None
+                            else np.empty((c_n, len(pool_idx)), dtype=np.float64)
+                        )
+                        if config.retrieval.seed_gamma > 0:
+                            q_ppr_s = b6_ppr_s
+                        else:
+                            assert w_graph is not None
+                            q_ppr_s = score_b6_ppr_with_text(
+                                pi_matrix=c_pi,
+                                retrieved_q_indices=r_idx_c,
+                                retrieved_q_scores=r_scores_c,
+                                graph=w_graph,
+                                pool_indices=pool_idx,
+                                gamma=b7_artifact.fallback_seed_gamma,
+                                damping=config.graph.damping,
+                                tol=config.graph.ppr_tol,
+                                max_iter=config.graph.ppr_max_iter,
+                            )
+                        c_query_ts = query_ts_month[c_start:c_end]
+                        hour_share_c = compute_hour_of_week_share(
+                            store.answer_user_idx,
+                            store.cum_votes.answer_ts,
+                            c_query_ts,
+                            pool_idx,
+                            len(store.user_ids),
+                            snap_ts_month,
+                        )
+                        x_chunk = assemble_b7_feature_matrix_chunk(
+                            {
+                                "b0_recent_activity": b0_s,
+                                "b1_reputation": b1_s,
+                                "b2_decayed_activity": b2_s,
+                                "b3_expertise": b3_s,
+                                "b4w_ppr": b4w_s,
+                                "question_ppr": q_ppr_s,
+                                "text_sim": txt_s,
+                            },
+                            hour_share_c,
+                            days_since_pool,
+                            feature_names=b7_artifact.model.feature_names,
+                        )
+                        init_scores: np.ndarray | None = None
+                        if b7_artifact.base == "b6":
+                            b6_s = score_b6_fusion(
+                                b3_scores=b3_s,
+                                ppr_text_scores=b6_ppr_s,
+                                text_sim_scores=txt_s,
+                                method=config.fusion.method,
+                                weights=config.fusion.weights,
+                                rrf_k=config.retrieval.rrf_k,
+                                tie_break_keys=c_tie_keys,
+                            )
+                            b6_std = b6_s.std(axis=1, keepdims=True)
+                            init_scores = (b6_s / np.where(b6_std > 0, b6_std, 1.0)).ravel()
+                        raw_scores = predict_b7_scores(
+                            b7_artifact.model,
+                            x_chunk.reshape(-1, len(b7_artifact.model.feature_names)),
+                            num_iterations=b7_artifact.iterations,
+                            init_scores=init_scores,
+                        ).reshape(c_n, len(pool_idx))
+                    ranked_pos = rank_candidates_with_tie_break(raw_scores, c_asker_pos, c_tie_keys, top_k=k_top)
+                    elapsed_ms = (
+                        b3_ms
+                        + b4w_ms
+                        + ret_ms
+                        + b6_ppr_ms
+                        + txt_ms
+                        + (time.perf_counter() - t_b7) * 1000.0
+                    )
                 else:
                     raise ValueError(f"Unsupported system: {sys_name!r}")
 

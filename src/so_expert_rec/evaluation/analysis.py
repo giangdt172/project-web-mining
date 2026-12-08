@@ -29,6 +29,7 @@ from so_expert_rec.features.snapshot import (
     load_question_bm25_texts,
     month_start_day,
 )
+from so_expert_rec.models.ltr import B7Artifact
 
 ALL_TEST_SYSTEMS: tuple[str, ...] = (
     "B0",
@@ -329,6 +330,7 @@ def evaluate_segments(
                 ("H3_B4w_minus_B4", "B4w", "B4"),
                 ("H4_B6_minus_B5", "B6", "B5"),
                 ("B6_minus_B3", "B6", "B3"),
+                ("B7_minus_B6", "B7", "B6"),
             ):
                 if a_sys in sys_summary and b_sys in sys_summary:
                     if "ndcg@10" in sys_summary[a_sys] and "ndcg@10" in sys_summary[b_sys]:
@@ -575,6 +577,9 @@ def _run_h1_to_h4_holm(
         ("B6_vs_B3", "B6", "B3"),
         ("B4w_vs_B4w_1hop", "B4w", "B4w_1hop"),
         ("B6_ppr_text_vs_B4w", "B6_ppr_text", "B4w"),
+        ("B7_vs_B6", "B7", "B6"),
+        ("B7_vs_B3", "B7", "B3"),
+        ("B7_vs_B5", "B7", "B5"),
     ):
         if sys_a in per_query and sys_b in per_query:
             diagnostics[dname] = asdict(
@@ -866,6 +871,7 @@ def evaluate_distribution_shift(
     store: PrecomputedStore | None = None,
     b5_fusion_override: tuple[str, dict[str, float]] | None = None,
     systems: tuple[str, ...] = ALL_TEST_SYSTEMS,
+    b7_artifact: B7Artifact | None = None,
 ) -> dict[str, Any]:
     """Run frozen systems on the post-Nov-2022 shift test window and report per-month trends (Section 9.5)."""
     output_dir = Path(output_dir)
@@ -883,6 +889,12 @@ def evaluate_distribution_shift(
         ),
     )
     b5_ref = b5_fusion_override or resolve_b5_fusion_reference(frozen_config)
+    eval_systems = (*systems, "B7") if (b7_artifact is not None and "B7" not in systems) else systems
+    resolved_b7 = (
+        replace(b7_artifact, b2_tau_days=frozen_config.baselines.b2_tau_days)
+        if (b7_artifact is not None and b7_artifact.b2_tau_days is None)
+        else b7_artifact
+    )
 
     if not frozen_config.splits.has_shift_test():
         raise ValueError("test_shift split is not configured (test_shift_start/end is null).")
@@ -898,7 +910,7 @@ def evaluate_distribution_shift(
     )
     question_bm25_texts = (
         load_question_bm25_texts(processed_dir, store)
-        if any(s in ("B6_ppr_text", "B6_text_sim", "B6") for s in systems)
+        if any(s in ("B6_ppr_text", "B6_text_sim", "B6", "B7") for s in eval_systems)
         else None
     )
 
@@ -908,10 +920,11 @@ def evaluate_distribution_shift(
         store,
         processed_dir,
         snapshots_dir,
-        systems=systems,
+        systems=eval_systems,
         use_snapshot_cache=True,
         b5_fusion_override=b5_ref,
         question_bm25_texts=question_bm25_texts,
+        b7_artifact=resolved_b7,
     )
     hyp_pack = _run_h1_to_h4_holm(ev["per_query"], frozen_config, tag="test_shift")
     seg_meta = build_query_segment_metadata(shift_batches, store, label_mode="useful")
@@ -949,6 +962,7 @@ def run_frozen_test_evaluation(
     systems: tuple[str, ...] = ALL_TEST_SYSTEMS,
     run_shift: bool = True,
     run_latency_benchmark: bool = True,
+    b7_artifact: B7Artifact | None = None,
 ) -> dict[str, Any]:
     """Execute single-touch frozen test evaluation on main test (pre-Nov 2022) and shift test (Section 9)."""
     output_dir = Path(output_dir)
@@ -966,6 +980,12 @@ def run_frozen_test_evaluation(
         ),
     )
     b5_ref = b5_fusion_override or resolve_b5_fusion_reference(frozen_config)
+    eval_systems = (*systems, "B7") if (b7_artifact is not None and "B7" not in systems) else systems
+    resolved_b7 = (
+        replace(b7_artifact, b2_tau_days=frozen_config.baselines.b2_tau_days)
+        if (b7_artifact is not None and b7_artifact.b2_tau_days is None)
+        else b7_artifact
+    )
 
     main_batches = load_eval_queries_by_month(
         processed_dir / "eval_queries.parquet",
@@ -977,7 +997,7 @@ def run_frozen_test_evaluation(
     )
     question_bm25_texts = (
         load_question_bm25_texts(processed_dir, store)
-        if any(s in ("B6_ppr_text", "B6_text_sim", "B6") for s in systems)
+        if any(s in ("B6_ppr_text", "B6_text_sim", "B6", "B7") for s in eval_systems)
         else None
     )
 
@@ -987,10 +1007,11 @@ def run_frozen_test_evaluation(
         store,
         processed_dir,
         snapshots_dir,
-        systems=systems,
+        systems=eval_systems,
         use_snapshot_cache=True,
         b5_fusion_override=b5_ref,
         question_bm25_texts=question_bm25_texts,
+        b7_artifact=resolved_b7,
     )
     main_hyps = _run_h1_to_h4_holm(main_ev["per_query"], frozen_config, tag="test_main")
     main_seg_meta = build_query_segment_metadata(main_batches, store, label_mode="useful")
@@ -998,7 +1019,7 @@ def run_frozen_test_evaluation(
     main_label_dist = summarize_label_distribution(main_batches, label_mode="useful")
 
     latency_report: dict[str, Any] = {}
-    if run_latency_benchmark and main_batches and "B6" in systems:
+    if run_latency_benchmark and main_batches and "B6" in eval_systems:
         latency_report = benchmark_online_b6_latency(
             batch=main_batches[-1],
             config=frozen_config,
@@ -1029,7 +1050,8 @@ def run_frozen_test_evaluation(
             output_dir=output_dir,
             store=store,
             b5_fusion_override=b5_ref,
-            systems=systems,
+            systems=eval_systems,
+            b7_artifact=resolved_b7,
         )
 
     report: dict[str, Any] = {

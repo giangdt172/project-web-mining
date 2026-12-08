@@ -12,6 +12,7 @@ import pytest
 
 from so_expert_rec.config import RetrievalConfig, SplitsConfig
 from so_expert_rec.evaluation import ltr_eval
+from so_expert_rec.evaluation.analysis import run_frozen_test_evaluation
 from so_expert_rec.evaluation.ltr_eval import (
     FEATURE_NAMES,
     LTRSetting,
@@ -20,9 +21,10 @@ from so_expert_rec.evaluation.ltr_eval import (
     evaluate_scores,
     flatten_training_rows,
     run_milestone7,
+    score_month,
     select_setting,
 )
-from so_expert_rec.evaluation.tuning import load_eval_queries_by_month
+from so_expert_rec.evaluation.tuning import evaluate_systems_on_batches, load_eval_queries_by_month
 from so_expert_rec.features.availability import (
     compute_days_since_last_answer,
     compute_hour_of_week_share,
@@ -30,6 +32,7 @@ from so_expert_rec.features.availability import (
 )
 from so_expert_rec.features.snapshot import PrecomputedStore, month_start_ts
 from so_expert_rec.models import ltr
+from so_expert_rec.models.ltr import B7Artifact, load_b7_artifact
 from tests.test_eval_and_ablations import _build_m5_synthetic_fixture
 
 B5 = ("linear", {"expertise": 0.5, "ppr": 0.5})
@@ -274,3 +277,201 @@ def test_run_milestone7_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     leaky = replace(cfg, splits=replace(cfg.splits, test_main_start="2023-08-01"))
     with pytest.raises(ValueError, match="test split"):
         run_milestone7(leaky, B5, out)
+
+
+def test_chunked_memmap_features_match_in_memory_and_bypass_2gb_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, _ = _build_m5_synthetic_fixture(tmp_path)
+    store = PrecomputedStore.load(cfg.paths.processed_dir)
+    batches = load_eval_queries_by_month(
+        cfg.paths.processed_dir / "eval_queries.parquet",
+        cfg.paths.processed_dir / "labels.parquet",
+        store.tag_to_idx,
+        "2022-01-01",
+        "2022-01-31",
+    )
+    in_mem = build_month_features(batches[0], cfg, store, B5, query_chunk_size=100)
+
+    monkeypatch.setattr(ltr_eval, "MAX_MONTH_MATRIX_BYTES", 100)
+    with pytest.raises(MemoryError, match="memmap_dir"):
+        build_month_features(batches[0], cfg, store, B5)
+
+    mm_dir = tmp_path / "mm"
+    chunked = build_month_features(
+        batches[0], cfg, store, B5, query_chunk_size=1, memmap_dir=mm_dir
+    )
+    assert isinstance(chunked.x, np.memmap)
+    assert isinstance(chunked.b6_base, np.memmap)
+    np.testing.assert_allclose(chunked.x, in_mem.x, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(chunked.b6_base, in_mem.b6_base, rtol=1e-8, atol=1e-9)
+    for sys_name in ("B3", "B5", "B6"):
+        np.testing.assert_allclose(
+            chunked.reference_scores[sys_name],
+            in_mem.reference_scores[sys_name],
+            rtol=1e-8,
+            atol=1e-9,
+        )
+
+
+def test_evaluate_systems_b7_matches_ltr_eval_exact(tmp_path: Path) -> None:
+    pytest.importorskip("lightgbm")
+    cfg, _ = _build_m5_synthetic_fixture(tmp_path)
+    store = PrecomputedStore.load(cfg.paths.processed_dir)
+    jan_batches = load_eval_queries_by_month(
+        cfg.paths.processed_dir / "eval_queries.parquet",
+        cfg.paths.processed_dir / "labels.parquet",
+        store.tag_to_idx,
+        "2022-01-01",
+        "2022-01-31",
+    )
+    jan_feat = build_month_features(jan_batches[0], cfg, store, B5)
+
+    for base in ("none", "b6"):
+        setting = LTRSetting(base=base, feature_set="z", num_leaves=4, min_data_in_leaf=1, iterations=4)
+        model = ltr_eval.train_setting([jan_feat], setting)
+        art = B7Artifact(model=model, base=base, iterations=4, b2_tau_days=cfg.baselines.b2_tau_days)
+
+        expected, _ = evaluate_scores([jan_feat], [score_month(model, jan_feat, base, iterations=4)])
+        got = evaluate_systems_on_batches(
+            jan_batches,
+            cfg,
+            store,
+            cfg.paths.processed_dir,
+            cfg.paths.snapshots_dir,
+            systems=("B3", "B5", "B6", "B7"),
+            b5_fusion_override=B5,
+            query_chunk_size=1,
+            b7_artifact=art,
+        )
+        for metric in ltr_eval.METRICS:
+            gap = float(np.abs(got["per_query"]["B7"][metric] - expected[metric]).max())
+            assert gap < 1e-12
+
+
+def test_evaluate_systems_b7_has_no_point_in_time_leakage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mutating answers dated >= 2022-01-01 must not alter January B7 features or metrics."""
+    pytest.importorskip("lightgbm")
+    from so_expert_rec.evaluation import tuning as tuning_mod
+
+    captured_features: list[np.ndarray] = []
+    orig_predict = tuning_mod.predict_b7_scores
+
+    def _spy_predict(model, features, num_iterations=None, init_scores=None):
+        captured_features.append(features.copy())
+        return orig_predict(model, features, num_iterations=num_iterations, init_scores=init_scores)
+
+    monkeypatch.setattr(tuning_mod, "predict_b7_scores", _spy_predict)
+
+    cfg_a, _ = _build_m5_synthetic_fixture(tmp_path / "a")
+    store_a = PrecomputedStore.load(cfg_a.paths.processed_dir)
+    batches_a = load_eval_queries_by_month(
+        cfg_a.paths.processed_dir / "eval_queries.parquet",
+        cfg_a.paths.processed_dir / "labels.parquet",
+        store_a.tag_to_idx,
+        "2022-01-01",
+        "2022-01-31",
+    )
+    feat_a = build_month_features(batches_a[0], cfg_a, store_a, B5)
+    setting = LTRSetting(base="b6", feature_set="z+raw", num_leaves=4, min_data_in_leaf=1, iterations=4)
+    model = ltr_eval.train_setting([feat_a], setting)
+    art = B7Artifact(model=model, base="b6", iterations=4, b2_tau_days=cfg_a.baselines.b2_tau_days)
+
+    res_a = evaluate_systems_on_batches(
+        batches_a,
+        cfg_a,
+        store_a,
+        cfg_a.paths.processed_dir,
+        cfg_a.paths.snapshots_dir,
+        systems=("B7",),
+        b5_fusion_override=B5,
+        b7_artifact=art,
+    )
+    feats_a = np.vstack(captured_features)
+    captured_features.clear()
+
+    cfg_b, _ = _build_m5_synthetic_fixture(tmp_path / "b")
+    store_b = PrecomputedStore.load(cfg_b.paths.processed_dir)
+    late = store_b.cum_votes.answer_ts >= month_start_ts("2022-01")
+    assert late.any()
+    store_b.cum_votes.answer_ts[late] = month_start_ts("2022-01")
+    store_b.cum_votes.answer_days[late] = int(month_start_ts("2022-01") // 86400)
+    store_b.answer_user_idx[late] = store_b.user_to_idx[10]
+    batches_b = load_eval_queries_by_month(
+        cfg_b.paths.processed_dir / "eval_queries.parquet",
+        cfg_b.paths.processed_dir / "labels.parquet",
+        store_b.tag_to_idx,
+        "2022-01-01",
+        "2022-01-31",
+    )
+    res_b = evaluate_systems_on_batches(
+        batches_b,
+        cfg_b,
+        store_b,
+        cfg_b.paths.processed_dir,
+        cfg_b.paths.snapshots_dir,
+        systems=("B7",),
+        b5_fusion_override=B5,
+        b7_artifact=art,
+    )
+    feats_b = np.vstack(captured_features)
+    np.testing.assert_array_equal(feats_a, feats_b)
+    for metric in ltr_eval.METRICS:
+        np.testing.assert_array_equal(res_a["per_query"]["B7"][metric], res_b["per_query"]["B7"][metric])
+
+
+def test_frozen_test_evaluation_with_b7_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("lightgbm")
+    cfg, _ = _build_m5_synthetic_fixture(tmp_path)
+    cfg = replace(
+        cfg,
+        retrieval=RetrievalConfig(seed_gamma=0.0),
+        splits=SplitsConfig(
+            val_tune_start="2022-01-01",
+            val_tune_end="2022-02-28",
+            val_check_start="2023-07-01",
+            val_check_end="2023-08-31",
+            test_main_start="2024-01-01",
+        ),
+    )
+    monkeypatch.setattr(
+        ltr_eval,
+        "GRID",
+        {"base": ("b6",), "feature_set": ("z",), "num_leaves": (4,), "min_data_in_leaf": (1,)},
+    )
+    monkeypatch.setattr(ltr_eval, "ITERATIONS", (2, 4))
+    ltr_out = tmp_path / "ltr_out"
+    run_milestone7(cfg, B5, ltr_out)
+    art = load_b7_artifact(ltr_out / "milestone7_b7_model.txt")
+    assert art.base == "b6"
+
+    # Evaluate frozen test using the 2023 labeled months as test_main
+    test_cfg = replace(
+        cfg,
+        splits=SplitsConfig(
+            test_main_start="2023-07-01",
+            test_main_end="2023-08-31",
+            test_shift_start=None,
+            test_shift_end=None,
+        ),
+    )
+    test_out = tmp_path / "test_out"
+    report = run_frozen_test_evaluation(
+        frozen_config=test_cfg,
+        snapshots_dir=test_cfg.paths.snapshots_dir,
+        output_dir=test_out,
+        b5_fusion_override=B5,
+        run_shift=False,
+        run_latency_benchmark=False,
+        b7_artifact=art,
+    )
+    main_sec = report["test_main"]
+    assert "B7" in main_sec["systems"]
+    assert all("B7" in rec["systems"] for rec in main_sec["per_month"])
+    assert "B7_vs_B6" in main_sec["diagnostics"]
+    assert set(main_sec["hypotheses_holm"]) == {"H1", "H2", "H3", "H4"}
+    assert "B7" in (test_out / "test_main_systems.csv").read_text(encoding="utf-8")
