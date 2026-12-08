@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -37,6 +38,7 @@ def run_milestone_1(
     expand_cluster: bool = True,
     skip_post_history: bool = False,
     restrict_dates: bool = False,
+    from_interim: bool = False,
 ) -> dict[str, object]:
     """Execute Milestone 1 end-to-end and write diagnostics to `reports/`."""
     t_start = time.perf_counter()
@@ -54,125 +56,174 @@ def run_milestone_1(
     for d in (interim_dir, processed_dir, figures_dir, tables_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    posts_src = resolve_table_source(raw_dir, "Posts")
-    votes_src = resolve_table_source(raw_dir, "Votes")
-    ph_src = resolve_table_source(raw_dir, "PostHistory")
-    tags_src = resolve_table_source(raw_dir, "Tags")
-    syn_src = resolve_synonyms_source(raw_dir)
+    if from_interim:
+        questions_parquet = interim_dir / "questions.parquet"
+        answers_parquet = interim_dir / "answers.parquet"
+        votes_parquet = interim_dir / "votes.parquet"
+        for req in (questions_parquet, answers_parquet, votes_parquet):
+            if not req.exists():
+                raise FileNotFoundError(
+                    f"--from-interim requested, but missing required Parquet file: {req}"
+                )
 
-    if posts_src is None:
-        raise FileNotFoundError(
-            f"Could not find Posts.xml or a .7z archive containing Posts.xml in {raw_dir}."
-        )
-    if votes_src is None:
-        raise FileNotFoundError(
-            f"Could not find Votes.xml or a .7z archive containing Votes.xml in {raw_dir}."
-        )
-
-    print(f"[1/6] Loading optional tag synonyms from: {syn_src or 'none'}")
-    synonym_map = build_synonym_map(syn_src)
-    print(f"      Loaded {len(synonym_map)} canonical tag synonym mappings.")
-
-    window_msg = f", window=[{min_date} .. {max_date}]" if use_date_window else ""
-    print(f"[2/6] Pass 1: scanning question tags in {posts_src[0]} (expand={expand_cluster}{window_msg})...")
-    scan_res = scan_question_tags(
-        posts_source=posts_src[0],
-        seed_tags=cfg.tag_cluster.seed_tags,
-        synonym_map=synonym_map,
-        cooccurrence_threshold=cfg.tag_cluster.cooccurrence_threshold,
-        min_tag_count=cfg.tag_cluster.min_tag_count,
-        inner_filename=posts_src[1],
-        expand_cluster=expand_cluster,
-        min_date=min_date,
-        max_date=max_date,
-        collect_kept_ids=False,
-    )
-    cluster_tags = set(scan_res["cluster_tags"])  # type: ignore[arg-type]
-    print(
-        f"      Scanned {scan_res['total_questions_scanned']:,} questions "
-        f"({scan_res['in_window_questions_scanned']:,} in window) -> "
-        f"{len(cluster_tags)} cluster tags."
-    )
-
-    audit_rows = scan_res["audit_rows"]
-    if audit_rows:
-        with (tables_dir / "tag_cluster_audit.csv").open("w", encoding="utf-8", newline="") as fh:
-            writer = csv.DictWriter(
-                fh,
-                fieldnames=[
-                    "tag",
-                    "is_seed",
-                    "total_questions",
-                    "seed_cooccur_questions",
-                    "p_seed_given_tag",
-                    "selected",
-                ],
+        kept_q_count = pq.read_metadata(questions_parquet).num_rows
+        cluster_tags: set[str] = set(cfg.tag_cluster.seed_tags)
+        interim_cluster_meta = interim_dir / "cluster_tags.json"
+        if interim_cluster_meta.exists():
+            meta_obj = json.loads(interim_cluster_meta.read_text(encoding="utf-8"))
+            if isinstance(meta_obj, dict) and isinstance(meta_obj.get("cluster_tags"), list):
+                cluster_tags = {str(t) for t in meta_obj["cluster_tags"]}
+            meta_out = dict(meta_obj) if isinstance(meta_obj, dict) else {"cluster_tags": sorted(cluster_tags)}
+            meta_out.setdefault("kept_questions", kept_q_count)
+            (processed_dir / "cluster_tags.json").write_text(
+                json.dumps(meta_out, indent=2), encoding="utf-8"
             )
-            writer.writeheader()
-            writer.writerows(audit_rows)  # type: ignore[arg-type]
+        else:
+            (processed_dir / "cluster_tags.json").write_text(
+                json.dumps(
+                    {
+                        "seed_tags": list(cfg.tag_cluster.seed_tags),
+                        "cluster_tags": sorted(cluster_tags),
+                        "kept_questions": kept_q_count,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
 
-    print(f"[3/6] Pass 2: extracting filtered Posts, Votes, Tags, and PostHistory to {interim_dir}...")
-    questions_parquet, answers_parquet = extract_posts_xml(
-        xml_path=posts_src[0],
-        output_dir=interim_dir,
-        cluster_tags=cluster_tags,
-        synonym_map=synonym_map,
-        kept_question_ids=None,
-        inner_filename=posts_src[1],
-        min_date=min_date,
-        max_date=max_date,
-    )
-    kept_q_count = pq.read_metadata(questions_parquet).num_rows
-    print(f"      Extracted {kept_q_count:,} cluster questions.")
-    cluster_meta_path = processed_dir / "cluster_tags.json"
-    cluster_meta_path.write_text(
-        json.dumps(
-            {
-                "seed_tags": scan_res["seed_tags"],
-                "cluster_tags": sorted(cluster_tags),
-                "cooccurrence_threshold": cfg.tag_cluster.cooccurrence_threshold,
-                "min_tag_count": cfg.tag_cluster.min_tag_count,
-                "total_questions_scanned": scan_res["total_questions_scanned"],
-                "in_window_questions_scanned": scan_res["in_window_questions_scanned"],
-                "extraction_window": [min_date, max_date],
-                "kept_questions": kept_q_count,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    kept_post_ids = collect_kept_post_ids(questions_parquet, answers_parquet)
-    votes_parquet = extract_votes_xml(
-        xml_path=votes_src[0],
-        kept_post_ids=kept_post_ids,
-        output_path=interim_dir / "votes.parquet",
-        inner_filename=votes_src[1],
-        min_date=min_date,
-    )
-    extract_tags_and_synonyms(
-        tags_xml=tags_src[0] if tags_src else None,
-        synonyms_path=syn_src,
-        output_dir=interim_dir,
-        tags_inner_filename=tags_src[1] if tags_src else None,
-    )
+        interim_audit = interim_dir / "tag_cluster_audit.csv"
+        if interim_audit.exists():
+            shutil.copy2(interim_audit, tables_dir / "tag_cluster_audit.csv")
 
-    post_history_parquet: Path | None = None
-    if not skip_post_history and ph_src is not None:
-        eval_qids = collect_eval_question_ids(
-            questions_parquet=questions_parquet,
-            eval_start=cfg.splits.val_tune_start,
-            eval_end=max_date,
+        ph_candidate = interim_dir / "post_history.parquet"
+        post_history_parquet: Path | None = (
+            ph_candidate if (not skip_post_history and ph_candidate.exists()) else None
         )
-        print(f"      Extracting PostHistory (types 1/2/3/10) for {len(eval_qids):,} eval questions...")
-        post_history_parquet = extract_post_history_xml(
-            xml_path=ph_src[0],
-            eval_question_ids=eval_qids,
-            output_path=interim_dir / "post_history.parquet",
-            include_close_events=True,
-            inner_filename=ph_src[1],
+        print(
+            f"[1-3/6] Using pre-exported interim Parquet tables in {interim_dir} "
+            f"({kept_q_count:,} questions, {len(cluster_tags)} cluster tags, "
+            f"post_history={'yes' if post_history_parquet else 'no'})."
         )
     else:
-        print("      Skipping PostHistory extraction (file absent or --skip-post-history set).")
+        posts_src = resolve_table_source(raw_dir, "Posts")
+        votes_src = resolve_table_source(raw_dir, "Votes")
+        ph_src = resolve_table_source(raw_dir, "PostHistory")
+        tags_src = resolve_table_source(raw_dir, "Tags")
+        syn_src = resolve_synonyms_source(raw_dir)
+
+        if posts_src is None:
+            raise FileNotFoundError(
+                f"Could not find Posts.xml or a .7z archive containing Posts.xml in {raw_dir}."
+            )
+        if votes_src is None:
+            raise FileNotFoundError(
+                f"Could not find Votes.xml or a .7z archive containing Votes.xml in {raw_dir}."
+            )
+
+        print(f"[1/6] Loading optional tag synonyms from: {syn_src or 'none'}")
+        synonym_map = build_synonym_map(syn_src)
+        print(f"      Loaded {len(synonym_map)} canonical tag synonym mappings.")
+
+        window_msg = f", window=[{min_date} .. {max_date}]" if use_date_window else ""
+        print(f"[2/6] Pass 1: scanning question tags in {posts_src[0]} (expand={expand_cluster}{window_msg})...")
+        scan_res = scan_question_tags(
+            posts_source=posts_src[0],
+            seed_tags=cfg.tag_cluster.seed_tags,
+            synonym_map=synonym_map,
+            cooccurrence_threshold=cfg.tag_cluster.cooccurrence_threshold,
+            min_tag_count=cfg.tag_cluster.min_tag_count,
+            inner_filename=posts_src[1],
+            expand_cluster=expand_cluster,
+            min_date=min_date,
+            max_date=max_date,
+            collect_kept_ids=False,
+        )
+        cluster_tags = set(scan_res["cluster_tags"])  # type: ignore[arg-type]
+        print(
+            f"      Scanned {scan_res['total_questions_scanned']:,} questions "
+            f"({scan_res['in_window_questions_scanned']:,} in window) -> "
+            f"{len(cluster_tags)} cluster tags."
+        )
+
+        audit_rows = scan_res["audit_rows"]
+        if audit_rows:
+            with (tables_dir / "tag_cluster_audit.csv").open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(
+                    fh,
+                    fieldnames=[
+                        "tag",
+                        "is_seed",
+                        "total_questions",
+                        "seed_cooccur_questions",
+                        "p_seed_given_tag",
+                        "selected",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerows(audit_rows)  # type: ignore[arg-type]
+
+        print(f"[3/6] Pass 2: extracting filtered Posts, Votes, Tags, and PostHistory to {interim_dir}...")
+        questions_parquet, answers_parquet = extract_posts_xml(
+            xml_path=posts_src[0],
+            output_dir=interim_dir,
+            cluster_tags=cluster_tags,
+            synonym_map=synonym_map,
+            kept_question_ids=None,
+            inner_filename=posts_src[1],
+            min_date=min_date,
+            max_date=max_date,
+        )
+        kept_q_count = pq.read_metadata(questions_parquet).num_rows
+        print(f"      Extracted {kept_q_count:,} cluster questions.")
+        cluster_meta_path = processed_dir / "cluster_tags.json"
+        cluster_meta_path.write_text(
+            json.dumps(
+                {
+                    "seed_tags": scan_res["seed_tags"],
+                    "cluster_tags": sorted(cluster_tags),
+                    "cooccurrence_threshold": cfg.tag_cluster.cooccurrence_threshold,
+                    "min_tag_count": cfg.tag_cluster.min_tag_count,
+                    "total_questions_scanned": scan_res["total_questions_scanned"],
+                    "in_window_questions_scanned": scan_res["in_window_questions_scanned"],
+                    "extraction_window": [min_date, max_date],
+                    "kept_questions": kept_q_count,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        kept_post_ids = collect_kept_post_ids(questions_parquet, answers_parquet)
+        votes_parquet = extract_votes_xml(
+            xml_path=votes_src[0],
+            kept_post_ids=kept_post_ids,
+            output_path=interim_dir / "votes.parquet",
+            inner_filename=votes_src[1],
+            min_date=min_date,
+        )
+        extract_tags_and_synonyms(
+            tags_xml=tags_src[0] if tags_src else None,
+            synonyms_path=syn_src,
+            output_dir=interim_dir,
+            tags_inner_filename=tags_src[1] if tags_src else None,
+        )
+
+        post_history_parquet = None
+        if not skip_post_history and ph_src is not None:
+            eval_qids = collect_eval_question_ids(
+                questions_parquet=questions_parquet,
+                eval_start=cfg.splits.val_tune_start,
+                eval_end=max_date,
+            )
+            print(f"      Extracting PostHistory (types 1/2/3/10) for {len(eval_qids):,} eval questions...")
+            post_history_parquet = extract_post_history_xml(
+                xml_path=ph_src[0],
+                eval_question_ids=eval_qids,
+                output_path=interim_dir / "post_history.parquet",
+                include_close_events=True,
+                inner_filename=ph_src[1],
+            )
+        else:
+            print("      Skipping PostHistory extraction (file absent or --skip-post-history set).")
 
     print("[4/6] Running vote-reconstructed score sanity check...")
     sanity = run_vote_score_sanity_check(questions_parquet, answers_parquet, votes_parquet)
@@ -265,12 +316,18 @@ def main() -> None:
         action="store_true",
         help="Restrict Pass-1/Pass-2 XML extraction to [splits.history_start, max split end].",
     )
+    parser.add_argument(
+        "--from-interim",
+        action="store_true",
+        help="Skip XML extraction and validate/label existing Parquet files in paths.interim_dir.",
+    )
     args = parser.parse_args()
     run_milestone_1(
         config_path=args.config,
         expand_cluster=not args.no_expand,
         skip_post_history=args.skip_post_history,
         restrict_dates=args.restrict_dates,
+        from_interim=args.from_interim,
     )
 
 

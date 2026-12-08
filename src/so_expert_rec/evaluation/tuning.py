@@ -46,7 +46,12 @@ from so_expert_rec.features.snapshot import (
     month_start_ts,
 )
 from so_expert_rec.graph.builder import HeterogeneousGraph
-from so_expert_rec.graph.ppr import build_per_tag_user_ppr_cache, compose_online_ppr
+from so_expert_rec.graph.ppr import (
+    build_per_tag_user_ppr_cache,
+    compose_online_ppr,
+    score_question_ppr_on_pool,
+    score_tag_ppr_on_pool,
+)
 from so_expert_rec.models.baselines import (
     score_b1_reputation_proxy,
     score_b4_one_hop,
@@ -1748,8 +1753,11 @@ def benchmark_online_ppr_latency(
         damping=config.graph.damping,
         tol=config.graph.ppr_tol,
         max_iter=config.graph.ppr_max_iter,
+        pool_indices=pool_idx,
+        graph=graph,
     )
     cache_build_ms = (time.perf_counter() - t_cache) * 1000.0
+    cache_nbytes = int(per_tag_cache.nbytes)
 
     # Time batched scoring on the same month for direct comparison
     t_batch = time.perf_counter()
@@ -1772,16 +1780,19 @@ def benchmark_online_ppr_latency(
         row = pi_mat.getrow(i)
         tag_w = {int(c): float(v) for c, v in zip(row.indices, row.data)}
         t_q = time.perf_counter()
-        u_scores = compose_online_ppr(
+        online_pool_scores[i] = compose_online_ppr(
             tag_weights=tag_w,
             question_weights=None,
             per_tag_user_ppr=per_tag_cache,
             p_question_to_user=graph.p_question_to_user,
             p_user_to_tag=graph.p_user_to_tag,
             damping=config.graph.damping,
+            pool_indices=pool_idx,
         )
-        online_pool_scores[i] = u_scores[pool_idx]
         online_latencies_ms[i] = (time.perf_counter() - t_q) * 1000.0
+
+    del per_tag_cache
+    gc.collect()
 
     max_abs_diff = (
         float(np.max(np.abs(online_pool_scores - batched_scores)))
@@ -1797,7 +1808,7 @@ def benchmark_online_ppr_latency(
         "graph_nnz": int(graph.p_transpose.nnz),
         "kappa": float(graph.kappa),
         "per_tag_cache_build_ms": float(cache_build_ms),
-        "per_tag_cache_bytes": int(per_tag_cache.nbytes),
+        "per_tag_cache_bytes": cache_nbytes,
         "batched_month_ms": float(batched_total_ms),
         "batched_per_query_ms": float(batched_total_ms / max(1, n_queries)),
         "online_per_query_latency_ms": summarize_latency_ms(online_latencies_ms),
@@ -2124,24 +2135,58 @@ def _tune_stage3_variant(
             c_b3_norm = normalize_component_scores(c_b3_raw).astype(np.float32, copy=False)
             c_retrieved = retriever.retrieve_many_k(c_texts, c_qids, k_vals)
 
+            # Exact PPR linearity: compute tag-only PPR ONCE per chunk and question-only PPR ONCE per K.
+            needs_pos_gamma = any(g > 0.0 for g in gamma_vals)
+            c_has_t = np.asarray(c_pi.sum(axis=1)).ravel() > 0.0
+            c_ppr_tag = score_tag_ppr_on_pool(
+                pi_matrix=c_pi,
+                graph=w_graph,
+                pool_indices=pool_idx,
+                damping=m3_config.graph.damping,
+                tol=m3_config.graph.ppr_tol,
+                max_iter=m3_config.graph.ppr_max_iter,
+            )
+            c_ppr_tag_norm = normalize_component_scores(c_ppr_tag).astype(np.float32, copy=False)
+
             for k_val in k_vals:
                 r_idx, r_sc = c_retrieved[k_val]
                 c_txt_raw = score_b6_text_sim(r_idx, r_sc, qu_qtau, pool_idx)
                 c_txt_norm = normalize_component_scores(c_txt_raw).astype(np.float32, copy=False)
-
-                for gamma_val in gamma_vals:
-                    c_ppr_raw = score_b6_ppr_with_text(
-                        pi_matrix=c_pi,
+                if needs_pos_gamma and w_graph.p_user_to_user is None:
+                    c_ppr_q, c_has_q = score_question_ppr_on_pool(
                         retrieved_q_indices=r_idx,
                         retrieved_q_scores=r_sc,
                         graph=w_graph,
                         pool_indices=pool_idx,
-                        gamma=gamma_val,
                         damping=m3_config.graph.damping,
                         tol=m3_config.graph.ppr_tol,
                         max_iter=m3_config.graph.ppr_max_iter,
                     )
-                    c_ppr_norm = normalize_component_scores(c_ppr_raw).astype(np.float32, copy=False)
+                else:
+                    c_ppr_q, c_has_q = None, None
+
+                for gamma_val in gamma_vals:
+                    if gamma_val == 0.0:
+                        c_ppr_raw = c_ppr_tag
+                        c_ppr_norm = c_ppr_tag_norm
+                    elif c_ppr_q is not None and c_has_q is not None:
+                        t_scale = np.where(c_has_q, 1.0 - float(gamma_val), 1.0)
+                        q_scale = np.where(c_has_q, np.where(c_has_t, float(gamma_val), 1.0), 0.0)
+                        c_ppr_raw = t_scale[:, None] * c_ppr_tag + q_scale[:, None] * c_ppr_q
+                        c_ppr_norm = normalize_component_scores(c_ppr_raw).astype(np.float32, copy=False)
+                    else:
+                        c_ppr_raw = score_b6_ppr_with_text(
+                            pi_matrix=c_pi,
+                            retrieved_q_indices=r_idx,
+                            retrieved_q_scores=r_sc,
+                            graph=w_graph,
+                            pool_indices=pool_idx,
+                            gamma=gamma_val,
+                            damping=m3_config.graph.damping,
+                            tol=m3_config.graph.ppr_tol,
+                            max_iter=m3_config.graph.ppr_max_iter,
+                        )
+                        c_ppr_norm = normalize_component_scores(c_ppr_raw).astype(np.float32, copy=False)
 
                     # 1. RRF on chunk
                     rrf_s = fuse_rrf(
@@ -2156,7 +2201,9 @@ def _tune_stage3_variant(
                     acc_r[0].append(rm["ndcg@10"])
                     acc_r[1].append(rm["recall@10"])
                     acc_r[2].append(rm["mrr@10"])
-                    del c_ppr_raw, rrf_s
+                    if gamma_val != 0.0:
+                        del c_ppr_raw
+                    del rrf_s
 
                     # 2. Linear simplex on chunk
                     for w_tuple in valid_lin_by_gamma[gamma_val]:
@@ -2172,8 +2219,10 @@ def _tune_stage3_variant(
                         acc_l[0].append(lm["ndcg@10"])
                         acc_l[1].append(lm["recall@10"])
                         acc_l[2].append(lm["mrr@10"])
-                    del c_ppr_norm
-                del c_txt_raw, c_txt_norm
+                    if gamma_val != 0.0:
+                        del c_ppr_norm
+                del c_txt_raw, c_txt_norm, c_ppr_q
+            del c_ppr_tag, c_ppr_tag_norm
         gc.collect()
 
     all_trials: list[dict[str, Any]] = []
@@ -2541,7 +2590,11 @@ def benchmark_online_b6_latency(
         damping=config.graph.damping,
         tol=config.graph.ppr_tol,
         max_iter=config.graph.ppr_max_iter,
+        pool_indices=pool_idx,
+        graph=graph,
     )
+    user_to_pool_pos = np.full(graph.num_users, -1, dtype=np.int64)
+    user_to_pool_pos[pool_idx] = np.arange(len(pool_idx), dtype=np.int64)
 
     # Batched reference for exact numerical verification (capped at max_queries to keep RAM bounded)
     sample_texts = batch.bm25_texts[:n_queries]
@@ -2590,15 +2643,16 @@ def benchmark_online_b6_latency(
             if has_q
             else None
         )
-        u_ppr = compose_online_ppr(
+        online_ppr_pool[i] = compose_online_ppr(
             tag_weights=tag_w,
             question_weights=q_w,
             per_tag_user_ppr=per_tag_cache,
             p_question_to_user=graph.p_question_to_user,
             p_user_to_tag=graph.p_user_to_tag,
             damping=config.graph.damping,
+            pool_indices=pool_idx,
+            user_to_pool_pos=user_to_pool_pos,
         )
-        online_ppr_pool[i] = u_ppr[pool_idx]
         t2 = time.perf_counter()
 
         _ = score_b6_text_sim(q_idx_1, q_sc_1, qu_qtau, pool_idx)
@@ -2607,6 +2661,9 @@ def benchmark_online_b6_latency(
         online_retrieval_ms[i] = (t1 - t0) * 1000.0
         online_ppr_ms[i] = (t2 - t1) * 1000.0
         online_total_ms[i] = (t3 - t0) * 1000.0
+
+    del per_tag_cache
+    gc.collect()
 
     max_diff = (
         float(np.max(np.abs(online_ppr_pool - batched_ppr)))

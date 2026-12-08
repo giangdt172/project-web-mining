@@ -6,7 +6,12 @@ import numpy as np
 from scipy import sparse
 
 from so_expert_rec.graph.builder import HeterogeneousGraph
-from so_expert_rec.graph.ppr import ppr_batch, ppr_one_hop_diagnostic, score_tag_ppr_on_pool
+from so_expert_rec.graph.ppr import (
+    ppr_batch,
+    ppr_one_hop_diagnostic,
+    score_question_ppr_on_pool,
+    score_tag_ppr_on_pool,
+)
 from so_expert_rec.models.fusion import fuse_linear, fuse_rrf, normalize_component_scores
 from so_expert_rec.retrieval.hybrid import (
     build_restart_matrix_with_text_seeds,
@@ -73,7 +78,7 @@ def score_b4_ppr(
     damping: float = 0.5,
     tol: float = 1e-7,
     max_iter: int = 100,
-    batch_size: int | None = 256,
+    batch_size: int | None = 64,
 ) -> np.ndarray:
     """B4 / B4w: Absorbing batched PPR with tag restart `pi_t` over the shared candidate pool."""
     return score_tag_ppr_on_pool(
@@ -140,12 +145,57 @@ def score_b6_ppr_with_text(
     damping: float = 0.5,
     tol: float = 1e-7,
     max_iter: int = 100,
-    batch_size: int | None = 256,
+    batch_size: int | None = 64,
 ) -> np.ndarray:
     """Absorbing batched PPR with mixed `(1 - gamma) * tags + gamma * retrieved_questions` seeds."""
+    if not (0.0 <= gamma <= 1.0):
+        raise ValueError(f"gamma must be in [0, 1], got {gamma}")
+
     n_queries = pi_matrix.shape[0]
     if n_queries == 0 or len(pool_indices) == 0:
         return np.empty((n_queries, len(pool_indices)), dtype=np.float64)
+
+    if gamma == 0.0:
+        return score_tag_ppr_on_pool(
+            pi_matrix=pi_matrix,
+            graph=graph,
+            pool_indices=pool_indices,
+            damping=damping,
+            tol=tol,
+            max_iter=max_iter,
+            batch_size=batch_size,
+        )
+
+    if graph.p_user_to_user is None:
+        # Exact linearity on 3-partite T->Q->U->T graph: x((1-g)*s_T + g*s_Q) = (1-g)*x(s_T) + g*x(s_Q)
+        x_q, has_q = score_question_ppr_on_pool(
+            retrieved_q_indices=retrieved_q_indices,
+            retrieved_q_scores=retrieved_q_scores,
+            graph=graph,
+            pool_indices=pool_indices,
+            damping=damping,
+            tol=tol,
+            max_iter=max_iter,
+            batch_size=batch_size,
+        )
+        pi_row_sums = np.asarray(pi_matrix.sum(axis=1)).ravel()
+        has_t = pi_row_sums > 0.0
+        tag_scale = np.where(has_q, 1.0 - float(gamma), 1.0)
+        q_scale = np.where(has_q, np.where(has_t, float(gamma), 1.0), 0.0)
+        if np.any(has_t & (tag_scale > 0.0)):
+            x_tag = score_tag_ppr_on_pool(
+                pi_matrix=pi_matrix,
+                graph=graph,
+                pool_indices=pool_indices,
+                damping=damping,
+                tol=tol,
+                max_iter=max_iter,
+                batch_size=batch_size,
+            )
+            return np.ascontiguousarray(
+                tag_scale[:, None] * x_tag + q_scale[:, None] * x_q, dtype=np.float64
+            )
+        return np.ascontiguousarray(q_scale[:, None] * x_q, dtype=np.float64)
 
     restart = build_restart_matrix_with_text_seeds(
         pi_matrix=pi_matrix,
@@ -156,16 +206,17 @@ def score_b6_ppr_with_text(
         num_nodes=graph.num_nodes,
         gamma=gamma,
     )
-    x_full = ppr_batch(
+    pool_nodes = graph.user_offset + np.asarray(pool_indices, dtype=np.int64)
+    x_pool = ppr_batch(
         p_transpose=graph.p_transpose,
         restart_matrix=restart,
         damping=damping,
         tol=tol,
         max_iter=max_iter,
         batch_size=batch_size,
+        row_indices=pool_nodes,
     )
-    pool_nodes = graph.user_offset + np.asarray(pool_indices, dtype=np.int64)
-    return np.ascontiguousarray(x_full[pool_nodes, :].T, dtype=np.float64)
+    return np.ascontiguousarray(x_pool.T, dtype=np.float64)
 
 
 def score_b6_one_hop_with_text(

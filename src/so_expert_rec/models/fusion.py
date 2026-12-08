@@ -122,9 +122,9 @@ def rank_candidates_with_tie_break(
             row[asker_pos] = -np.inf
 
         if use_partition:
-            # Find the k-th largest score (0-indexed k-1 in descending order)
-            part = np.argpartition(-row, k - 1)
-            kth_val = row[part[k - 1]]
+            # Find the k-th largest score without allocating a negated copy of `row`
+            part = np.argpartition(row, n_pool - k)
+            kth_val = row[part[n_pool - k]]
             cand = np.flatnonzero(row >= kth_val)
             if cand.size <= n_pool // 2:
                 sub_order = np.lexsort((-tie_break_keys[i, cand], -row[cand]))
