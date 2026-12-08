@@ -21,7 +21,7 @@ Core architecture:
 ├── docs/                    # Design specification (v3)
 ├── notebooks/               # Exploratory analysis (horizon curves, volume checks, demo)
 ├── reports/                 # Generated figures and evaluation tables
-├── scripts/                 # End-to-end milestone pipeline entrypoints (01–06) + graph visualization (07)
+├── scripts/                 # End-to-end milestone pipeline entrypoints (01–09)
 ├── src/so_expert_rec/       # Core library
 │   ├── data/                # Streaming XML extraction, tag cluster, cleaning, labels, precompute
 │   ├── features/            # Answer quality, expertise matrices, availability, monthly snapshots
@@ -53,7 +53,17 @@ uv sync --all-extras
 5. `scripts/05_evaluate_test.py` — Single-touch frozen evaluation on main test (pre-Nov 2022) and distribution-shift test, with H1–H4 significance tests (pass `--b7-model` to also evaluate B7).
 6. `scripts/06_run_ablations_and_analyses.py` — Ablations, segment breakdowns, responded-vs-useful analysis, load concentration, and latency benchmarks (pass `--b7-model` to include B7 in segments).
 7. `scripts/07_visualize_graphs.py` — Visualize the cached heterogeneous transition graph (static PNG + interactive HTML). See [Graph Visualizations](#graph-visualizations).
-8. `scripts/08_train_ltr.py` — Train B7 (LightGBM LambdaRank + availability features) on validation months 1–4 using chunked memmap feature caches (`--chunk-size`, `--cache-dir`) and adopt or reject it against linear fusion on months 5–6. Needs `uv sync --extra dev --extra ltr`; see [milestone 7](docs/milestone_7_implementation.md).
+8. `scripts/08_train_ltr.py` — Train B7 (LightGBM LambdaRank + availability features) on validation months 1–4 and adopt or reject it against linear fusion on months 5–6. Needs `uv sync --extra dev --extra ltr`; see [milestone 7](docs/milestone_7_implementation.md).
+9. `scripts/09_run_demo.py` — Launch the FastAPI + minimal UI demo serving online recommendations with cached per-tag PPR and CC BY-SA 4.0 explanations. Needs `uv sync --extra dev --extra demo`; see [milestone 8](docs/milestone_8_implementation.md).
+
+## Online Demo (Milestone 8)
+
+```bash
+uv sync --extra dev --extra demo
+uv run python scripts/09_run_demo.py --config reports/sample_ds/tables/tuned_milestone4_config.yaml --month 2021-12
+```
+
+Open `http://127.0.0.1:8000` for the minimal UI, or query `GET /health`, `GET /api/tags`, and `POST /api/recommend`. See [milestone 8](docs/milestone_8_implementation.md) for details.
 
 ## Dataset Embeddings on Kaggle
 
