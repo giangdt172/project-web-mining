@@ -37,7 +37,7 @@ labels:
   answer_horizon_days: 7      # H_a
   vote_horizon_days: 30       # H_v
   useful_score_threshold: 1
-  dump_date: "2022-11-25"     # BigQuery public Stack Overflow freeze date
+  dump_date: "2022-09-25"     # Actual max date in exported BigQuery tables (prevents censored labels)
 
 splits:
   history_start: "2017-01-01"
@@ -48,9 +48,9 @@ splits:
   val_check_end: "2021-12-31"
   test_main_start: "2022-01-01"
   test_main_end: "2022-09-30"
-  # Note: BigQuery public SO ends 2022-11-25 (no 2023-2024 test_shift data).
-  test_shift_start: "2023-07-01"
-  test_shift_end: "2024-06-30"
+  # Note: BigQuery public SO export ends 2022-09-25 (no 2023-2024 test_shift data).
+  test_shift_start: null
+  test_shift_end: null
 
 candidates:
   activity_window_days: 180

@@ -50,8 +50,8 @@ uv sync --all-extras
 2. `scripts/02_build_dataset.py` — Tag cluster expansion, cleaning, initial `PostHistory` text views, fixed-horizon labels, cumulative votes.
 3. `scripts/03_build_snapshots.py` — Build dependency-cached monthly snapshots (`q_tau`, `E`, CSR graphs, BM25 indexes, optional embeddings).
 4. `scripts/04_run_tuning.py` — Staged tuning on validation months 1–4 and overfitting check / B7 comparison on months 5–6.
-5. `scripts/05_evaluate_test.py` — Single-touch frozen evaluation on main test (pre-Nov 2022) and distribution-shift test, with H1–H4 significance tests.
-6. `scripts/06_run_ablations_and_analyses.py` — Ablations, segment breakdowns, responded-vs-useful analysis, load concentration, and latency benchmarks.
+5. `scripts/05_evaluate_test.py` — Single-touch frozen evaluation on main test (pre-Nov 2022) and distribution-shift test, with H1–H4 significance tests (pass `--b7-model` to also evaluate B7).
+6. `scripts/06_run_ablations_and_analyses.py` — Ablations, segment breakdowns, responded-vs-useful analysis, load concentration, and latency benchmarks (pass `--b7-model` to include B7 in segments).
 7. `scripts/07_visualize_graphs.py` — Visualize the cached heterogeneous transition graph (static PNG + interactive HTML). See [Graph Visualizations](#graph-visualizations).
 8. `scripts/08_train_ltr.py` — Train B7 (LightGBM LambdaRank + availability features) on validation months 1–4 and adopt or reject it against linear fusion on months 5–6. Needs `uv sync --extra dev --extra ltr`; see [milestone 7](docs/milestone_7_implementation.md).
 9. `scripts/09_run_demo.py` — Launch the FastAPI + minimal UI demo serving online recommendations with cached per-tag PPR and CC BY-SA 4.0 explanations. Needs `uv sync --extra dev --extra demo`; see [milestone 8](docs/milestone_8_implementation.md).

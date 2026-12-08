@@ -222,6 +222,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# CodeGraph local index
+.codegraph/
+
 # Project data, caches, and generated artifacts
 data/raw/*
 !data/raw/.gitkeep
