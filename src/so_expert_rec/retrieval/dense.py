@@ -20,6 +20,7 @@ import numpy as np
 DENSE_MODELS: dict[str, str] = {
     "minilm": "sentence-transformers/all-MiniLM-L6-v2",
     "bge_small": "BAAI/bge-small-en-v1.5",
+    "granite_r2": "ibm-granite/granite-embedding-english-r2",
 }
 
 _CHECKED_ARRAYS = (

@@ -248,5 +248,6 @@ reports/tables/*
 *.npy
 *.xml
 *.7z
+results.zip
 *.duckdb
 *.duckdb.wal

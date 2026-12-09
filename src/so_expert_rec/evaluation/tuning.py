@@ -2600,9 +2600,15 @@ def run_milestone6_tuning(
     with Path(grid_path).open("r", encoding="utf-8") as fh:
         grid: dict[str, Any] = yaml.safe_load(fh) or {}
     requested = grid.get("stage_3_text_and_fusion", {}).get("retrieval_variant", ["bm25"])
+    requested_dense_keys = [
+        str(name).removeprefix("dense_")
+        for name in requested
+        if str(name).startswith("dense_") and str(name).removeprefix("dense_") in DENSE_MODELS
+    ]
+    hybrid_keys = requested_dense_keys or list(DENSE_MODELS)
     variants: list[str] = []
     for name in requested:
-        variants += [f"hybrid_{key}" for key in DENSE_MODELS] if name == "hybrid" else [str(name)]
+        variants += [f"hybrid_{key}" for key in hybrid_keys] if name == "hybrid" else [str(name)]
 
     # Simplest first: BM25, then dense, then hybrid (grid order within each kind)
     variants.sort(key=lambda v: ("bm25", "dense", "hybrid").index(v.split("_")[0]))

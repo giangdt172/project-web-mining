@@ -259,7 +259,7 @@ def _run_notebook_with_fake_encoder(
     exec(next(c for c in cells if "def run_model(" in c), ns)  # noqa: S102
     monkeypatch.setattr(ns["subprocess"], "check_output", lambda *a, **k: "numpy==0\n")
     work_dir.mkdir()
-    for key in DENSE_MODELS:
+    for key in ns["MODEL_SPECS"]:
         directory = ns["run_model"](key)
         ns["verify_artifact"](directory)
         archive = ns["package_artifact_zip"](directory, work_dir / f"{key}.zip")
