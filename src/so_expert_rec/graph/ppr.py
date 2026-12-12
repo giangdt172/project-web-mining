@@ -217,6 +217,79 @@ def _ppr_3partite_block_chunk(
     raise ValueError(f"Unsupported start_block={start_block!r} (expected 'tag' or 'question')")
 
 
+def _ppr_hetero_block_chunk(
+    ptq_t: sparse.csr_matrix,
+    pqu_t: sparse.csr_matrix,
+    put_t: sparse.csr_matrix,
+    puu_t: sparse.csr_matrix | None,
+    seed_dense: np.ndarray,
+    start_block: str,
+    pool_indices: np.ndarray | None,
+    damping: float,
+    tol: float,
+    max_iter: int,
+) -> np.ndarray:
+    """Exact block-iterative absorbing PPR supporting optional `U -> U` transitions.
+
+    Avoids touching zero blocks in full `N x N` `P^T` while matching full-graph `_ppr_batch_chunk`
+    exactly when `puu_t is not None` (or `None`).
+    """
+    n_users = pqu_t.shape[0]
+    out_rows = n_users if pool_indices is None else len(pool_indices)
+    width = seed_dense.shape[1]
+    x_u = np.zeros((out_rows, width), dtype=np.float64)
+    if seed_dense.size == 0 or out_rows == 0 or damping <= 0.0:
+        return x_u
+
+    seed_scaled = (1.0 - damping) * seed_dense
+    if start_block == "tag":
+        t_vec: np.ndarray | None = seed_scaled
+        q_vec: np.ndarray | None = None
+        u_vec: np.ndarray | None = None
+    elif start_block == "question":
+        t_vec = None
+        q_vec = seed_scaled
+        u_vec = None
+    else:
+        raise ValueError(f"Unsupported start_block={start_block!r} (expected 'tag' or 'question')")
+
+    for _ in range(max_iter):
+        next_q = (ptq_t @ t_vec) * damping if t_vec is not None else None
+        next_u_q = (pqu_t @ q_vec) * damping if q_vec is not None else None
+        next_u_u = (puu_t @ u_vec) * damping if (puu_t is not None and u_vec is not None) else None
+        if next_u_q is not None and next_u_u is not None:
+            next_u: np.ndarray | None = next_u_q + next_u_u
+        elif next_u_q is not None:
+            next_u = next_u_q
+        else:
+            next_u = next_u_u
+        next_t = (put_t @ u_vec) * damping if u_vec is not None else None
+        if next_u is not None:
+            x_u += next_u if pool_indices is None else next_u[pool_indices, :]
+        active = [v.sum(axis=0) for v in (next_t, next_q, next_u) if v is not None]
+        if not active:
+            break
+        tot = active[0].copy()
+        for v in active[1:]:
+            tot += v
+        if float(tot.max()) < tol:
+            break
+        t_vec, q_vec, u_vec = next_t, next_q, next_u
+    return x_u
+
+
+def _block_transposes(
+    graph: HeterogeneousGraph,
+) -> tuple[sparse.csr_matrix, sparse.csr_matrix, sparse.csr_matrix, sparse.csr_matrix | None]:
+    """Extract transposed CSR block transition matrices `(ptq_t, pqu_t, put_t, puu_t)`."""
+    return (
+        graph.p_tag_to_question.T.tocsr(),
+        graph.p_question_to_user.T.tocsr(),
+        graph.p_user_to_tag.T.tocsr(),
+        graph.p_user_to_user.T.tocsr() if graph.p_user_to_user is not None else None,
+    )
+
+
 def ppr_one_hop_diagnostic(
     pi_matrix: sparse.csr_matrix,
     p_tag_to_question: sparse.csr_matrix,
@@ -249,11 +322,15 @@ def build_per_tag_user_ppr_cache(
 
     When `pool_indices` is provided, only columns for users in `pool_indices` are retained,
     returning shape `(|T|, |pool|)` instead of `(|T|, |U|)` to keep memory bounded on large graphs.
-    When `graph` is provided (and has no `U -> U` edges), uses exact 3-partite block iteration.
+    When `graph` is provided, uses exact block iteration (`_ppr_3partite_block_chunk` when
+    `p_user_to_user is None`, `_ppr_hetero_block_chunk` otherwise).
 
     Returns:
         Dense matrix of shape `(|T|, |U|)` (or `(|T|, |pool|)`) where row `t` is `x_t[users]`.
     """
+    if not (0.0 <= damping < 1.0):
+        raise ValueError(f"damping must be in [0, 1), got {damping}")
+
     n_nodes = p_transpose.shape[0]
     t_start, t_stop, _ = tag_slice.indices(n_nodes)
     u_start, u_stop, _ = user_slice.indices(n_nodes)
@@ -275,27 +352,30 @@ def build_per_tag_user_ppr_cache(
     batches = [active_tags[start : start + chunk] for start in range(0, len(active_tags), chunk)]
     workers = _default_ppr_workers() if num_workers is None else max(1, int(num_workers))
 
-    if graph is not None and graph.p_user_to_user is None:
-        ptq_t = graph.p_tag_to_question.T.tocsr()
-        pqu_t = graph.p_question_to_user.T.tocsr()
-        put_t = graph.p_user_to_tag.T.tocsr()
+    if graph is not None:
+        ptq_t, pqu_t, put_t, puu_t = _block_transposes(graph)
 
-        def _run_3p(batch_tags: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        def _run_block(batch_tags: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             width = len(batch_tags)
             t_seed = np.zeros((num_tags, width), dtype=np.float64)
             t_seed[batch_tags, np.arange(width)] = 1.0
-            x_u = _ppr_3partite_block_chunk(
-                ptq_t, pqu_t, put_t, t_seed, "tag", pool_arr, damping, tol, max_iter
-            )
+            if puu_t is None:
+                x_u = _ppr_3partite_block_chunk(
+                    ptq_t, pqu_t, put_t, t_seed, "tag", pool_arr, damping, tol, max_iter
+                )
+            else:
+                x_u = _ppr_hetero_block_chunk(
+                    ptq_t, pqu_t, put_t, puu_t, t_seed, "tag", pool_arr, damping, tol, max_iter
+                )
             return batch_tags, x_u.T
 
         if workers > 1 and len(batches) > 1:
             with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as ex:
-                for b_tags, sub in ex.map(_run_3p, batches):
+                for b_tags, sub in ex.map(_run_block, batches):
                     cache[b_tags] = sub
         else:
             for b_tags in batches:
-                _, sub = _run_3p(b_tags)
+                _, sub = _run_block(b_tags)
                 cache[b_tags] = sub
         return cache
 
@@ -331,6 +411,9 @@ def compose_online_ppr(
     damping: float = 0.5,
     pool_indices: np.ndarray | None = None,
     user_to_pool_pos: np.ndarray | None = None,
+    p_user_to_user: sparse.csr_matrix | None = None,
+    uu_tol: float = 1e-12,
+    uu_max_iter: int = 50,
 ) -> np.ndarray:
     """Compose exact query user PPR scores from cached per-tag vectors via linearity (Section 5.2).
 
@@ -340,11 +423,13 @@ def compose_online_ppr(
         x_q[U]    = d * sum_u P(q, u) * x_u[U]
                   = d * (1 - d) * P(q, .) + d^2 * (P(q, .) @ P_UT) @ per_tag_user_ppr
 
+    When `p_user_to_user` is provided, propagates `u_mass` through `sum_{m>=0} (d * P_UU)^m`
+    before applying the direct user and return-to-tag terms (`p_user_to_tag` and
+    `p_user_to_user` already encode per-user normalization).
+
     When `pool_indices` is provided, `per_tag_user_ppr` must have shape `(|T|, |pool|)` (as built
     with `build_per_tag_user_ppr_cache(..., pool_indices=pool_indices)`), and scores are returned
     directly over `pool_indices`.
-
-    Note: assumes no User -> User edges (standard T -> Q -> U -> T schema).
     """
     num_tags, out_width = per_tag_user_ppr.shape
     scores = np.zeros(out_width, dtype=np.float64)
@@ -381,10 +466,23 @@ def compose_online_ppr(
             # 1-step user mass from question seeds: (1, |U|) sparse
             u_mass = (q_vec @ p_question_to_user).tocsr()
             if u_mass.nnz > 0:
-                # Direct user term: d * (1 - d) * u_mass
+                if p_user_to_user is not None and p_user_to_user.nnz > 0:
+                    u_eff = u_mass.copy()
+                    term = u_mass
+                    for _ in range(uu_max_iter):
+                        term = (term @ p_user_to_user).tocsr()
+                        if term.nnz == 0:
+                            break
+                        term.data *= damping
+                        u_eff = (u_eff + term).tocsr()
+                        if float(term.data.sum()) < uu_tol:
+                            break
+                else:
+                    u_eff = u_mass
+                # Direct user term: d * (1 - d) * u_eff
                 direct_scale = damping * (1.0 - damping)
                 if pool_indices is None:
-                    scores[u_mass.indices] += direct_scale * u_mass.data
+                    scores[u_eff.indices] += direct_scale * u_eff.data
                 else:
                     if user_to_pool_pos is None:
                         num_total_users = p_question_to_user.shape[1]
@@ -392,12 +490,12 @@ def compose_online_ppr(
                         user_to_pool_pos[np.asarray(pool_indices, dtype=np.int64)] = np.arange(
                             len(pool_indices), dtype=np.int64
                         )
-                    mapped = user_to_pool_pos[u_mass.indices]
+                    mapped = user_to_pool_pos[u_eff.indices]
                     in_pool = mapped >= 0
                     if np.any(in_pool):
-                        scores[mapped[in_pool]] += direct_scale * u_mass.data[in_pool]
-                # Return-to-tag term: d^2 * (u_mass @ P_UT) @ per_tag_user_ppr
-                t_mass = (u_mass @ p_user_to_tag).tocsr()
+                        scores[mapped[in_pool]] += direct_scale * u_eff.data[in_pool]
+                # Return-to-tag term: d^2 * (u_eff @ P_UT) @ per_tag_user_ppr
+                t_mass = (u_eff @ p_user_to_tag).tocsr()
                 if t_mass.nnz > 0:
                     scores += (damping * damping) * (t_mass.data @ per_tag_user_ppr[t_mass.indices])
 
@@ -433,54 +531,43 @@ def score_tag_ppr_on_pool(
     num_workers: int | None = None,
 ) -> np.ndarray:
     """Run batched absorbing PPR with tag restarts `pi_t` and extract `(B, |pool|)` user scores."""
+    if not (0.0 <= damping < 1.0):
+        raise ValueError(f"damping must be in [0, 1), got {damping}")
+
     n_queries = pi_matrix.shape[0]
     pool_arr = np.asarray(pool_indices, dtype=np.int64)
     if n_queries == 0 or len(pool_arr) == 0:
         return np.empty((n_queries, len(pool_arr)), dtype=np.float64)
 
-    if graph.p_user_to_user is None:
-        if not (0.0 <= damping < 1.0):
-            raise ValueError(f"damping must be in [0, 1), got {damping}")
-        ptq_t = graph.p_tag_to_question.T.tocsr()
-        pqu_t = graph.p_question_to_user.T.tocsr()
-        put_t = graph.p_user_to_tag.T.tocsr()
-        pi_csc = pi_matrix.T.tocsc()
-        chunk = n_queries if (batch_size is None or batch_size <= 0) else min(int(batch_size), n_queries)
-        ranges = [(start, min(start + chunk, n_queries)) for start in range(0, n_queries, chunk)]
-        workers = _default_ppr_workers() if num_workers is None else max(1, int(num_workers))
-        out = np.empty((n_queries, len(pool_arr)), dtype=np.float64)
+    ptq_t, pqu_t, put_t, puu_t = _block_transposes(graph)
+    pi_csc = pi_matrix.T.tocsc()
+    chunk = n_queries if (batch_size is None or batch_size <= 0) else min(int(batch_size), n_queries)
+    ranges = [(start, min(start + chunk, n_queries)) for start in range(0, n_queries, chunk)]
+    workers = _default_ppr_workers() if num_workers is None else max(1, int(num_workers))
+    out = np.empty((n_queries, len(pool_arr)), dtype=np.float64)
 
-        def _run_chunk(rng: tuple[int, int]) -> tuple[int, int, np.ndarray]:
-            start, end = rng
-            t_seed = pi_csc[:, start:end].toarray().astype(np.float64, copy=False)
+    def _run_chunk(rng: tuple[int, int]) -> tuple[int, int, np.ndarray]:
+        start, end = rng
+        t_seed = pi_csc[:, start:end].toarray().astype(np.float64, copy=False)
+        if puu_t is None:
             x_u = _ppr_3partite_block_chunk(
                 ptq_t, pqu_t, put_t, t_seed, "tag", pool_arr, damping, tol, max_iter
             )
-            return start, end, x_u.T
-
-        if workers > 1 and len(ranges) > 1:
-            with ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as ex:
-                for start, end, sub in ex.map(_run_chunk, ranges):
-                    out[start:end] = sub
         else:
-            for rng in ranges:
-                start, end, sub = _run_chunk(rng)
-                out[start:end] = sub
-        return out
+            x_u = _ppr_hetero_block_chunk(
+                ptq_t, pqu_t, put_t, puu_t, t_seed, "tag", pool_arr, damping, tol, max_iter
+            )
+        return start, end, x_u.T
 
-    restart = build_tag_restart_matrix(pi_matrix, graph)
-    pool_nodes = graph.user_offset + pool_arr
-    x_pool = ppr_batch(
-        p_transpose=graph.p_transpose,
-        restart_matrix=restart,
-        damping=damping,
-        tol=tol,
-        max_iter=max_iter,
-        batch_size=batch_size,
-        row_indices=pool_nodes,
-        num_workers=num_workers,
-    )
-    return np.ascontiguousarray(x_pool.T, dtype=np.float64)
+    if workers > 1 and len(ranges) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as ex:
+            for start, end, sub in ex.map(_run_chunk, ranges):
+                out[start:end] = sub
+    else:
+        for rng in ranges:
+            start, end, sub = _run_chunk(rng)
+            out[start:end] = sub
+    return out
 
 
 def score_question_ppr_on_pool(
@@ -500,6 +587,9 @@ def score_question_ppr_on_pool(
         `(scores, has_question_seeds)` where `scores` has shape `(B, |pool|)` (zero rows where
         no positive retrieved questions exist) and `has_question_seeds` is a boolean mask `(B,)`.
     """
+    if not (0.0 <= damping < 1.0):
+        raise ValueError(f"damping must be in [0, 1), got {damping}")
+
     q_idx = np.asarray(retrieved_q_indices, dtype=np.int64)
     q_scores = np.maximum(0.0, np.asarray(retrieved_q_scores, dtype=np.float64))
     n_queries = q_idx.shape[0]
@@ -526,49 +616,31 @@ def score_question_ppr_on_pool(
     )
     q_seed_csc.sum_duplicates()
 
-    if graph.p_user_to_user is None:
-        if not (0.0 <= damping < 1.0):
-            raise ValueError(f"damping must be in [0, 1), got {damping}")
-        ptq_t = graph.p_tag_to_question.T.tocsr()
-        pqu_t = graph.p_question_to_user.T.tocsr()
-        put_t = graph.p_user_to_tag.T.tocsr()
-        chunk = n_queries if (batch_size is None or batch_size <= 0) else min(int(batch_size), n_queries)
-        ranges = [(start, min(start + chunk, n_queries)) for start in range(0, n_queries, chunk)]
-        workers = _default_ppr_workers() if num_workers is None else max(1, int(num_workers))
-        out = np.empty((n_queries, len(pool_arr)), dtype=np.float64)
+    ptq_t, pqu_t, put_t, puu_t = _block_transposes(graph)
+    chunk = n_queries if (batch_size is None or batch_size <= 0) else min(int(batch_size), n_queries)
+    ranges = [(start, min(start + chunk, n_queries)) for start in range(0, n_queries, chunk)]
+    workers = _default_ppr_workers() if num_workers is None else max(1, int(num_workers))
+    out = np.empty((n_queries, len(pool_arr)), dtype=np.float64)
 
-        def _run_chunk(rng: tuple[int, int]) -> tuple[int, int, np.ndarray]:
-            start, end = rng
-            q_seed = q_seed_csc[:, start:end].toarray().astype(np.float64, copy=False)
+    def _run_chunk(rng: tuple[int, int]) -> tuple[int, int, np.ndarray]:
+        start, end = rng
+        q_seed = q_seed_csc[:, start:end].toarray().astype(np.float64, copy=False)
+        if puu_t is None:
             x_u = _ppr_3partite_block_chunk(
                 ptq_t, pqu_t, put_t, q_seed, "question", pool_arr, damping, tol, max_iter
             )
-            return start, end, x_u.T
-
-        if workers > 1 and len(ranges) > 1:
-            with ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as ex:
-                for start, end, sub in ex.map(_run_chunk, ranges):
-                    out[start:end] = sub
         else:
-            for rng in ranges:
-                start, end, sub = _run_chunk(rng)
-                out[start:end] = sub
-        return out, has_q
+            x_u = _ppr_hetero_block_chunk(
+                ptq_t, pqu_t, put_t, puu_t, q_seed, "question", pool_arr, damping, tol, max_iter
+            )
+        return start, end, x_u.T
 
-    restart = sparse.csc_matrix(
-        (q_data, (q_rows + graph.question_offset, q_cols)),
-        shape=(graph.num_nodes, n_queries),
-    )
-    restart.sum_duplicates()
-    pool_nodes = graph.user_offset + pool_arr
-    x_pool = ppr_batch(
-        p_transpose=graph.p_transpose,
-        restart_matrix=restart,
-        damping=damping,
-        tol=tol,
-        max_iter=max_iter,
-        batch_size=batch_size,
-        row_indices=pool_nodes,
-        num_workers=num_workers,
-    )
-    return np.ascontiguousarray(x_pool.T, dtype=np.float64), has_q
+    if workers > 1 and len(ranges) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as ex:
+            for start, end, sub in ex.map(_run_chunk, ranges):
+                out[start:end] = sub
+    else:
+        for rng in ranges:
+            start, end, sub = _run_chunk(rng)
+            out[start:end] = sub
+    return out, has_q
