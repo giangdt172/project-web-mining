@@ -1,0 +1,108 @@
+paths:
+  raw_dir: data/raw
+  interim_dir: data/interim/so_bq
+  processed_dir: data/processed/so_bq
+  snapshots_dir: data/snapshots/so_bq
+  embeddings_dir: data/embeddings/so_bq
+  reports_dir: reports/so_bq
+
+tag_cluster:
+  seed_tags:
+    - pytorch
+    - tensorflow
+    - keras
+    - cuda
+    - deep-learning
+    - machine-learning
+    - scikit-learn
+  cooccurrence_threshold: 0.1
+  min_tag_count: 10
+  target_min_questions: 50000
+  target_max_questions: 300000
+
+labels:
+  answer_horizon_days: 7
+  vote_horizon_days: 30
+  useful_score_threshold: 1
+  dump_date: "2022-09-25"
+
+splits:
+  history_start: "2017-01-01"
+  history_end: "2021-06-30"
+  val_tune_start: "2021-07-01"
+  val_tune_end: "2021-10-31"
+  val_check_start: "2021-11-01"
+  val_check_end: "2021-12-31"
+  test_main_start: "2022-01-01"
+  test_main_end: "2022-09-30"
+  test_shift_start: null
+  test_shift_end: null
+  restrict_extraction_to_splits: false
+
+candidates:
+  activity_window_days: 365
+
+quality:
+  epsilon: 0.5
+  beta: 2.0
+  tau_days: 180.0
+  smoothing_m: 10.0
+  expertise_variant: E_prod
+  cap_vote_horizon: true
+
+graph:
+  kappa_multiplier: 2.0
+  damping: 0.7
+  ppr_tol: 1.0e-7
+  ppr_max_iter: 100
+  include_asker_answerer: false
+  uniform_tag_weights: false
+  one_hop_only: false
+  tq_temporal: true
+  tq_answered_only: true
+  qu_undecayed: true
+  uu_mode: competition
+  eta: 0.0
+  tag_seed_idf_alpha: 0.5
+
+retrieval:
+  variant: bm25
+  dense_model: sentence-transformers/all-MiniLM-L6-v2
+  top_k: 50
+  seed_gamma: 0.3
+  question_seed_tau_days: 180.0
+  rrf_k: 60
+
+fusion:
+  method: linear
+  weights:
+    expertise: 0.5
+    ppr: 0.5
+    text_sim: 0.0
+  tie_break_seed: 42
+
+baselines:
+  b0_window_days: 90
+  b2_tau_days: 180.0
+  b4_damping: 0.5
+
+evaluation:
+  primary_metric: ndcg@10
+  cutoffs:
+    - 5
+    - 10
+  bootstrap_samples: 1000
+  randomization_trials: 10000
+  alpha: 0.05
+  random_seed: 42
+
+v4:
+  kappa_grid: [1.0, 2.0, 4.0]
+  damping_grid: [0.5, 0.7, 0.85]
+  idf_alpha_grid: [0.0, 0.5, 1.0]
+  eta_grid: [0.05, 0.1, 0.2, 0.3]
+  gamma_grid: [0.1, 0.2, 0.3, 0.4, 0.5]
+  question_seed_tau_grid: [180.0, null]
+  bm25_top_k: 50
+  l1_damping: 0.85
+  online_benchmark_queries: 100
