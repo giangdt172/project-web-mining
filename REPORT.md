@@ -1,4 +1,4 @@
-# Graph-Centric Expert Recommendation on Stack Overflow
+# Stack Overflow Expert and Topic Discovery
 
 **Code & Configuration:** [link_analysis_v4.yaml](file:///home/webmining/project-web-mining/configs/link_analysis_v4.yaml), [builder.py](file:///home/webmining/project-web-mining/src/so_expert_rec/graph/builder.py), [ppr.py](file:///home/webmining/project-web-mining/src/so_expert_rec/graph/ppr.py), [walks.py](file:///home/webmining/project-web-mining/src/so_expert_rec/graph/walks.py), [snapshot.py](file:///home/webmining/project-web-mining/src/so_expert_rec/features/snapshot.py), [run_link_analysis_v4.py](file:///home/webmining/project-web-mining/scripts/run_link_analysis_v4.py)  
 **Experiment Artifacts:** [results.md](file:///home/webmining/project-web-mining/results/results.md), [test_main_summary.csv](file:///home/webmining/project-web-mining/results/test_main_summary.csv), [test_main_hypotheses.csv](file:///home/webmining/project-web-mining/results/test_main_hypotheses.csv), [tuning_val_tune.json](file:///home/webmining/project-web-mining/results/tuning_val_tune.json), [online_latency_and_explain.json](file:///home/webmining/project-web-mining/results/online_latency_and_explain.json)
@@ -145,6 +145,9 @@ We compare our **Proposed Method (Graph-Centric H-PPR)** against **3 simple, dis
 - **Temporal Consistency & Warm-User Robustness:** Our method beats all three baselines in **`8/8` test months** (`+0.0054` to `+0.0152` NDCG@10 over Bayesian User–Tag Quality) and on the validation audit (`2021-11`–`2021-12`, `N = 2,569`: **`0.2438`** vs. `0.2341`). Across the `7,668` warm queries (excluding `2,019` `cold_start` queries capped at `0.0000`), it reaches **`0.3154` vs. `0.3048` NDCG@10** (`0.3377` vs. `0.3341` NDCG@30, `0.3472` vs. `0.3436` NDCG@50, `0.2975` vs. `0.2881` MRR@50), beating Bayesian User–Tag Quality by **`2.58×`** on low-history contributors (`1–4` answers: `0.0486` vs. `0.0188`) and **`+35.0%`** on moderate-history experts (`5–19` answers: `0.1060` vs. `0.0785`), while matching it on frequent experts ($\ge 20$ answers: `0.4654` vs. `0.4662` NDCG@10; higher MRR@10 `0.4340` vs. `0.4332`).
 - **Balanced Recommendation Load & Fast Online Serving:** Flat and global baselines send `92.8%`–`100%` of Top-5 slots to the Top-1% elite contributors, whereas our graph walk cuts `Top-1% Load Share` to **`74.0%`** (`-18.9` percentage points) and reduces `Gini Top-5` from `0.9935` to `0.9637`. Using the precomputed per-tag cache (`150.08 s` offline build on `2022-01`), online single-query CPU inference runs in **`p50 = 84.05 ms` (`p95 = 125.48 ms`)**, matching batched PPR within `max_abs_diff = 1.82e-10`.
 
+![Main Test Comparison Across Cutoffs](results/figures/fig2_main_multi_cutoff.png)
+**Figure 4:** Zoomed `×100` grouped bar comparison across the three topic-aware methods (`2022-01`–`2022-08`, `N = 9,687`) on `NDCG@10/30/50` (`A`), `MRR@10/50` (`B`), and `Recall@5/10/50` (`C`), clearly showing every rank-weighted gain and the `@50` tail trade-off without broken axes (Global PageRank values are noted below the panels and in Table 1).
+
 ### 5.2 Method Component Breakdown (Ablation Study)
 
 #### Table 2: Step-by-Step Graph Component Ablation (`test_main`, `N = 9,687`)
@@ -174,5 +177,8 @@ To make the model's decisions concrete, consider a real test query from `2022-01
   1. **`72.44%` (`0.004170`) — Direct Tag Expertise (`Tag → Question → User`, Hop 2):** Consistent high-quality recent answers across both `tensor` (`0.004615` unscaled tag contribution) and `tensorflow` (`0.003726`).
   2. **`24.18%` (`0.001392`) — Similar Retrieved Questions (`Question_ret → User`, Hop 1):** User `#9657861` previously answered 4 closely related BM25 hits with strong intrinsic quality $P_{QU} \in [0.677, 0.751]$, notably `#70419275` (*"Apply linear algebra to ragged tensor in tensorflow"*, `2021-12-20`, $P_{QU} = 0.677$) and `#70373342` (*"Error with tensorflow map_fn. Unable to specify output signature"*, `2021-12-16`, $P_{QU} = 0.728$).
   3. **`3.38%` (`0.000195`) — Multi-Hop Reinforcement ($k \ge 3$ hops):** Higher-order diffusion across related TensorFlow tags and co-answered questions.
+
+![Worked Example Top-5 Attribution and Audit Trace for Question #70546468](results/figures/fig5_real_case_study.png)
+**Figure 5:** Path-attribution analysis for test query `#70546468`: (`A`) how direct tag paths and BM25 entry seeds rank the Top-5 candidates out of `23,182` (widening Rank `#1`'s lead from `1.15×` to `1.53×` and surfacing specialist `#3` from tag rank `#58`), and (`B`) exact walk-evidence audit trace for Rank `#1` (User `#9657861`, true Accepted Answer).
 
 This example illustrates why the graph-centric design works: tag transitions establish broad domain reliability (`72.4%`), BM25 entry seeds surface fine-grained specialization such as `ragged-tensors` (`24.2%`), and every score comes with a transparent path explanation.
