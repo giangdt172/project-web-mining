@@ -182,3 +182,9 @@ To make the model's decisions concrete, consider a real test query from `2022-01
 **Figure 5:** Path-attribution analysis for test query `#70546468`: (`A`) how direct tag paths and BM25 entry seeds rank the Top-5 candidates out of `23,182` (widening Rank `#1`'s lead from `1.15×` to `1.53×` and surfacing specialist `#3` from tag rank `#58`), and (`B`) exact walk-evidence audit trace for Rank `#1` (User `#9657861`, true Accepted Answer).
 
 This example illustrates why the graph-centric design works: tag transitions establish broad domain reliability (`72.4%`), BM25 entry seeds surface fine-grained specialization such as `ragged-tensors` (`24.2%`), and every score comes with a transparent path explanation.
+
+---
+
+## 7. Future Work
+
+A related open problem is **User-to-Topic and Question Recommendation** — recommending new topics or unanswered questions for an expert to tackle next. In principle, the closed `Tag → Question → User → Tag` graph can seed Absorbing PPR on a user node $e_u$ ($x_{\text{topic}}(u) = (1 - d)\sum_{k=0}^{\infty} d^k (P^\top)^k e_u$) to surface related tags or candidate questions without changing the graph structure. However, matching a contributor to **exact** questions or fine-grained topics requires rich semantic understanding beyond tag co-occurrence and lexical BM25: it depends on high-quality neural embeddings and a dedicated semantic retrieval stack (alongside online or debiased evaluation due to historical exposure bias). Because building a full semantic retrieval pipeline lies outside our graph-centric link-analysis scope, we leave topic and question recommendation to future work.
