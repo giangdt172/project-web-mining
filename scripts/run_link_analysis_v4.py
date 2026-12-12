@@ -243,11 +243,20 @@ def _rank_and_eval_chunk(
     tie_keys: np.ndarray,
     gt_list: list[dict[int, int]],
     k_top: int,
+    k_ndcg: int | tuple[int, ...] = 10,
+    k_recall: tuple[int, ...] = (5, 10),
+    k_mrr: int | tuple[int, ...] = 10,
 ) -> tuple[dict[str, np.ndarray], np.ndarray]:
     """Rank a query chunk with tie-breaking and evaluate per-query metrics."""
     ranked_pos = rank_candidates_with_tie_break(scores, asker_pos, tie_keys, top_k=k_top)
     ranked_uids = pool_uids[ranked_pos] if k_top > 0 else np.empty((len(gt_list), 0), dtype=np.int64)
-    metrics = evaluate_ranked_user_ids(ranked_uids, gt_list, k_ndcg=10, k_recall=(5, 10), k_mrr=10)
+    metrics = evaluate_ranked_user_ids(
+        ranked_uids,
+        gt_list,
+        k_ndcg=k_ndcg,
+        k_recall=k_recall,
+        k_mrr=k_mrr,
+    )
     return metrics, ranked_uids
 
 
@@ -664,9 +673,13 @@ def evaluate_v4_systems_on_batches(
     )
 
     per_sys_ndcg10: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
+    per_sys_ndcg30: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
+    per_sys_ndcg50: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
     per_sys_rec5: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
     per_sys_rec10: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
+    per_sys_rec50: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
     per_sys_mrr10: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
+    per_sys_mrr50: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
     per_sys_top5_uids: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
     per_sys_batch_lat_ms: dict[str, list[float]] = {s: [] for s in V4_SYSTEMS}
     per_sys_query_lat_ms: dict[str, list[float]] = {s: [] for s in V4_SYSTEMS}
@@ -874,16 +887,21 @@ def evaluate_v4_systems_on_batches(
         bm25_ms_month = (time.perf_counter() - t_bm25) * 1000.0
 
         m_ndcg10: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
+        m_ndcg30: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
+        m_ndcg50: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
         m_rec5: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
         m_rec10: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
+        m_rec50: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
         m_mrr10: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
+        m_mrr50: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
         m_top5: dict[str, list[np.ndarray]] = {s: [] for s in V4_SYSTEMS}
         m_elapsed_ms: dict[str, float] = {s: 0.0 for s in V4_SYSTEMS}
         m_elapsed_ms["L1"] += l1_solve_ms
         m_elapsed_ms["L2"] += l2_solve_ms
         m_elapsed_ms["M4"] += bm25_ms_month
 
-        k_top = min(10, len(pool_idx))
+        k_top = min(50, len(pool_idx))
+        eval_cutoffs = {"k_ndcg": (10, 30, 50), "k_recall": (5, 10, 50), "k_mrr": (10, 50)}
         n_q = len(batch.question_ids)
         n_batch_q = max(1, n_q)
 
@@ -908,7 +926,7 @@ def evaluate_v4_systems_on_batches(
                 if n_tau_sub is not None
                 else np.empty((c_n, 0), dtype=np.float64)
             )
-            m_b2, top_b2 = _rank_and_eval_chunk(s_b2, pool_uids, c_asker, c_tie, c_gt, k_top)
+            m_b2, top_b2 = _rank_and_eval_chunk(s_b2, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
             m_elapsed_ms["B2"] += (time.perf_counter() - t0) * 1000.0
 
             # B3
@@ -918,24 +936,24 @@ def evaluate_v4_systems_on_batches(
                 if exp_sub is not None
                 else np.empty((c_n, 0), dtype=np.float64)
             )
-            m_b3, top_b3 = _rank_and_eval_chunk(s_b3, pool_uids, c_asker, c_tie, c_gt, k_top)
+            m_b3, top_b3 = _rank_and_eval_chunk(s_b3, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
             m_elapsed_ms["B3"] += (time.perf_counter() - t0) * 1000.0
 
             # L1
             t0 = time.perf_counter()
             s_l1 = np.broadcast_to(l1_pool[None, :], (c_n, len(pool_idx)))
-            m_l1, top_l1 = _rank_and_eval_chunk(s_l1, pool_uids, c_asker, c_tie, c_gt, k_top)
+            m_l1, top_l1 = _rank_and_eval_chunk(s_l1, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
             m_elapsed_ms["L1"] += (time.perf_counter() - t0) * 1000.0
 
             # L2
             t0 = time.perf_counter()
             s_l2 = np.broadcast_to(l2_pool[None, :], (c_n, len(pool_idx)))
-            m_l2, top_l2 = _rank_and_eval_chunk(s_l2, pool_uids, c_asker, c_tie, c_gt, k_top)
+            m_l2, top_l2 = _rank_and_eval_chunk(s_l2, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
             m_elapsed_ms["L2"] += (time.perf_counter() - t0) * 1000.0
 
             if include_raw_hits and raw_hits_pool is not None:
                 s_raw = np.broadcast_to(raw_hits_pool[None, :], (c_n, len(pool_idx)))
-                m_raw, _ = _rank_and_eval_chunk(s_raw, pool_uids, c_asker, c_tie, c_gt, k_top)
+                m_raw, _ = _rank_and_eval_chunk(s_raw, pool_uids, c_asker, c_tie, c_gt, min(10, k_top))
                 raw_hits_ndcg10.append(m_raw["ndcg@10"])
 
             # M0
@@ -948,7 +966,7 @@ def evaluate_v4_systems_on_batches(
                 tol=cfg_m0.graph.ppr_tol,
                 max_iter=cfg_m0.graph.ppr_max_iter,
             )
-            m_m0, top_m0 = _rank_and_eval_chunk(s_m0, pool_uids, c_asker, c_tie, c_gt, k_top)
+            m_m0, top_m0 = _rank_and_eval_chunk(s_m0, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
             m_elapsed_ms["M0"] += (time.perf_counter() - t0) * 1000.0
 
             # M1
@@ -961,7 +979,7 @@ def evaluate_v4_systems_on_batches(
                 tol=cfg_m1.graph.ppr_tol,
                 max_iter=cfg_m1.graph.ppr_max_iter,
             )
-            m_m1, top_m1 = _rank_and_eval_chunk(s_m1, pool_uids, c_asker, c_tie, c_gt, k_top)
+            m_m1, top_m1 = _rank_and_eval_chunk(s_m1, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
             m_elapsed_ms["M1"] += (time.perf_counter() - t0) * 1000.0
 
             # M2
@@ -976,7 +994,7 @@ def evaluate_v4_systems_on_batches(
             )
             m2_solve_ms = (time.perf_counter() - t0) * 1000.0
             t_r = time.perf_counter()
-            m_m2, top_m2 = _rank_and_eval_chunk(s_m2, pool_uids, c_asker, c_tie, c_gt, k_top)
+            m_m2, top_m2 = _rank_and_eval_chunk(s_m2, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
             m_elapsed_ms["M2"] += m2_solve_ms + (time.perf_counter() - t_r) * 1000.0
 
             # M3
@@ -996,7 +1014,7 @@ def evaluate_v4_systems_on_batches(
                 )
                 m3_solve_ms = (time.perf_counter() - t0) * 1000.0
                 t_r = time.perf_counter()
-                m_m3, top_m3 = _rank_and_eval_chunk(s_m3, pool_uids, c_asker, c_tie, c_gt, k_top)
+                m_m3, top_m3 = _rank_and_eval_chunk(s_m3, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
                 m_elapsed_ms["M3"] += m3_solve_ms + (time.perf_counter() - t_r) * 1000.0
             if best_eta_m3 == 0.0:
                 m_elapsed_ms["M3"] += m2_solve_ms
@@ -1033,7 +1051,7 @@ def evaluate_v4_systems_on_batches(
             s_m4 = combine_tag_and_question_scores(
                 x_tag_m4, x_ret_m4, has_t_c, has_q_c, gamma=best_gamma
             )
-            m_m4, top_m4 = _rank_and_eval_chunk(s_m4, pool_uids, c_asker, c_tie, c_gt, k_top)
+            m_m4, top_m4 = _rank_and_eval_chunk(s_m4, pool_uids, c_asker, c_tie, c_gt, k_top, **eval_cutoffs)
             m_elapsed_ms["M4"] += m4_tag_ms + (time.perf_counter() - t0) * 1000.0
 
             chunk_map = {
@@ -1049,31 +1067,47 @@ def evaluate_v4_systems_on_batches(
             }
             for s_name, (m_d, top_uids) in chunk_map.items():
                 m_ndcg10[s_name].append(m_d["ndcg@10"])
+                m_ndcg30[s_name].append(m_d["ndcg@30"])
+                m_ndcg50[s_name].append(m_d["ndcg@50"])
                 m_rec5[s_name].append(m_d["recall@5"])
                 m_rec10[s_name].append(m_d["recall@10"])
+                m_rec50[s_name].append(m_d["recall@50"])
                 m_mrr10[s_name].append(m_d["mrr@10"])
+                m_mrr50[s_name].append(m_d["mrr@50"])
                 if k_top >= 5:
                     m_top5[s_name].append(top_uids[:, :5])
 
         month_sys_summary: dict[str, dict[str, float]] = {}
         for s_name in V4_SYSTEMS:
             ndcg_m = np.concatenate(m_ndcg10[s_name]) if m_ndcg10[s_name] else np.empty(0)
+            ndcg30_m = np.concatenate(m_ndcg30[s_name]) if m_ndcg30[s_name] else np.empty(0)
+            ndcg50_m = np.concatenate(m_ndcg50[s_name]) if m_ndcg50[s_name] else np.empty(0)
             rec5_m = np.concatenate(m_rec5[s_name]) if m_rec5[s_name] else np.empty(0)
             rec10_m = np.concatenate(m_rec10[s_name]) if m_rec10[s_name] else np.empty(0)
+            rec50_m = np.concatenate(m_rec50[s_name]) if m_rec50[s_name] else np.empty(0)
             mrr10_m = np.concatenate(m_mrr10[s_name]) if m_mrr10[s_name] else np.empty(0)
+            mrr50_m = np.concatenate(m_mrr50[s_name]) if m_mrr50[s_name] else np.empty(0)
             per_sys_batch_lat_ms[s_name].append(m_elapsed_ms[s_name])
             per_sys_query_lat_ms[s_name].append(m_elapsed_ms[s_name] / n_batch_q)
             per_sys_ndcg10[s_name].append(ndcg_m)
+            per_sys_ndcg30[s_name].append(ndcg30_m)
+            per_sys_ndcg50[s_name].append(ndcg50_m)
             per_sys_rec5[s_name].append(rec5_m)
             per_sys_rec10[s_name].append(rec10_m)
+            per_sys_rec50[s_name].append(rec50_m)
             per_sys_mrr10[s_name].append(mrr10_m)
+            per_sys_mrr50[s_name].append(mrr50_m)
             if m_top5[s_name]:
                 per_sys_top5_uids[s_name].append(np.vstack(m_top5[s_name]))
             month_sys_summary[s_name] = {
                 "ndcg_at_10": float(ndcg_m.mean()) if ndcg_m.size else 0.0,
+                "ndcg_at_30": float(ndcg30_m.mean()) if ndcg30_m.size else 0.0,
+                "ndcg_at_50": float(ndcg50_m.mean()) if ndcg50_m.size else 0.0,
                 "recall_at_5": float(rec5_m.mean()) if rec5_m.size else 0.0,
                 "recall_at_10": float(rec10_m.mean()) if rec10_m.size else 0.0,
+                "recall_at_50": float(rec50_m.mean()) if rec50_m.size else 0.0,
                 "mrr_at_10": float(mrr10_m.mean()) if mrr10_m.size else 0.0,
+                "mrr_at_50": float(mrr50_m.mean()) if mrr50_m.size else 0.0,
                 "batch_latency_ms": float(m_elapsed_ms[s_name]),
             }
 
@@ -1107,9 +1141,13 @@ def evaluate_v4_systems_on_batches(
     mean_pool_n = round(results["pool"]["mean_pool_size"])
     for s_name in V4_SYSTEMS:
         ndcg10 = np.concatenate(per_sys_ndcg10[s_name]) if per_sys_ndcg10[s_name] else np.empty(0)
+        ndcg30 = np.concatenate(per_sys_ndcg30[s_name]) if per_sys_ndcg30[s_name] else np.empty(0)
+        ndcg50 = np.concatenate(per_sys_ndcg50[s_name]) if per_sys_ndcg50[s_name] else np.empty(0)
         rec5 = np.concatenate(per_sys_rec5[s_name]) if per_sys_rec5[s_name] else np.empty(0)
         rec10 = np.concatenate(per_sys_rec10[s_name]) if per_sys_rec10[s_name] else np.empty(0)
+        rec50 = np.concatenate(per_sys_rec50[s_name]) if per_sys_rec50[s_name] else np.empty(0)
         mrr10 = np.concatenate(per_sys_mrr10[s_name]) if per_sys_mrr10[s_name] else np.empty(0)
+        mrr50 = np.concatenate(per_sys_mrr50[s_name]) if per_sys_mrr50[s_name] else np.empty(0)
         top5 = (
             np.vstack(per_sys_top5_uids[s_name])
             if per_sys_top5_uids[s_name]
@@ -1124,6 +1162,10 @@ def evaluate_v4_systems_on_batches(
             mrr_at_10=float(mrr10.mean()) if mrr10.size else 0.0,
             top1pct_slot_share=top1_share,
             gini_top5=gini,
+            ndcg_at_30=float(ndcg30.mean()) if ndcg30.size else 0.0,
+            ndcg_at_50=float(ndcg50.mean()) if ndcg50.size else 0.0,
+            recall_at_50=float(rec50.mean()) if rec50.size else 0.0,
+            mrr_at_50=float(mrr50.mean()) if mrr50.size else 0.0,
         )
         results["systems"][s_name] = {
             **asdict(summary),
@@ -1132,9 +1174,13 @@ def evaluate_v4_systems_on_batches(
         }
         results["per_query"][s_name] = {
             "ndcg@10": ndcg10,
+            "ndcg@30": ndcg30,
+            "ndcg@50": ndcg50,
             "recall@5": rec5,
             "recall@10": rec10,
+            "recall@50": rec50,
             "mrr@10": mrr10,
+            "mrr@50": mrr50,
         }
 
     if include_raw_hits:
@@ -1569,9 +1615,13 @@ def _write_test_csv_exports(
                 "system": sys_name,
                 "num_queries": s["num_queries"],
                 "ndcg_at_10": s["ndcg_at_10"],
+                "ndcg_at_30": s["ndcg_at_30"],
+                "ndcg_at_50": s["ndcg_at_50"],
                 "recall_at_5": s["recall_at_5"],
                 "recall_at_10": s["recall_at_10"],
+                "recall_at_50": s["recall_at_50"],
                 "mrr_at_10": s["mrr_at_10"],
+                "mrr_at_50": s["mrr_at_50"],
                 "top1pct_slot_share": s["top1pct_slot_share"],
                 "gini_top5": s["gini_top5"],
                 "batch_latency_mean_ms": s["batch_latency_ms"]["mean_ms"],
@@ -1622,9 +1672,13 @@ def _write_test_csv_exports(
                         "share_of_queries": payload["share_of_queries"],
                         "system": sys_name,
                         "ndcg_at_10": m["ndcg@10"],
+                        "ndcg_at_30": m["ndcg@30"],
+                        "ndcg_at_50": m["ndcg@50"],
                         "recall_at_5": m["recall@5"],
                         "recall_at_10": m["recall@10"],
+                        "recall_at_50": m["recall@50"],
                         "mrr_at_10": m["mrr@10"],
+                        "mrr_at_50": m["mrr@50"],
                     }
                 )
     _write_csv(
@@ -1636,9 +1690,13 @@ def _write_test_csv_exports(
             "share_of_queries",
             "system",
             "ndcg_at_10",
+            "ndcg_at_30",
+            "ndcg_at_50",
             "recall_at_5",
             "recall_at_10",
+            "recall_at_50",
             "mrr_at_10",
+            "mrr_at_50",
         ],
         seg_rows,
     )
@@ -1656,9 +1714,13 @@ def _write_test_csv_exports(
                     "cold_start_share": rec["cold_start_share"],
                     "system": sys_name,
                     "ndcg_at_10": m["ndcg_at_10"],
-                    "recall_at_5": m["recall_at_5"],
+                    "ndcg_at_30": m["ndcg_at_30"],
+                    "ndcg_at_50": m["ndcg_at_50"],
+                    "recall_at_5": m["recall@5"] if "recall@5" in m else m["recall_at_5"],
                     "recall_at_10": m["recall_at_10"],
+                    "recall_at_50": m["recall_at_50"],
                     "mrr_at_10": m["mrr_at_10"],
+                    "mrr_at_50": m["mrr_at_50"],
                     "batch_latency_ms": m["batch_latency_ms"],
                 }
             )
@@ -1672,9 +1734,13 @@ def _write_test_csv_exports(
             "cold_start_share",
             "system",
             "ndcg_at_10",
+            "ndcg_at_30",
+            "ndcg_at_50",
             "recall_at_5",
             "recall_at_10",
+            "recall_at_50",
             "mrr_at_10",
+            "mrr_at_50",
             "batch_latency_ms",
         ],
         monthly_rows,
@@ -1711,6 +1777,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--skip-tuning",
         action="store_true",
         help="Skip val_tune hyperparameter sweep and use defaults from YAML.",
+    )
+    parser.add_argument(
+        "--reuse-tuning",
+        type=Path,
+        default=None,
+        help="Reuse previously tuned hyperparameters from a tuning_val_tune.json file.",
+    )
+    parser.add_argument(
+        "--skip-val-check",
+        action="store_true",
+        help="Skip evaluation on val_check split.",
+    )
+    parser.add_argument(
+        "--skip-online-benchmark",
+        action="store_true",
+        help="Skip 2022-01 online latency benchmark and path explainability output.",
     )
     return parser.parse_args(argv)
 
@@ -1771,7 +1853,11 @@ def main(argv: list[str] | None = None) -> None:
             bm25_texts_cache = load_question_bm25_texts(cfg.paths.processed_dir, store)
         return bm25_texts_cache
 
-    if args.skip_tuning:
+    if args.reuse_tuning is not None:
+        tuning_report = json.loads(Path(args.reuse_tuning).read_text(encoding="utf-8"))
+        selected = dict(tuning_report["selected"])
+        print(f"Reusing tuned hyperparameters from {args.reuse_tuning}")
+    elif args.skip_tuning:
         selected = {
             "kappa_multiplier": float(cfg.graph.kappa_multiplier),
             "damping": float(cfg.graph.damping),
@@ -1800,36 +1886,39 @@ def main(argv: list[str] | None = None) -> None:
         tuning_report["config"] = config_to_dict(cfg)
         selected = tuning_report["selected"]
 
-    (output_dir / "tuning_val_tune.json").write_text(
-        json.dumps(tuning_report, indent=2, default=_json_default), encoding="utf-8"
-    )
-    print(f"Wrote {output_dir / 'tuning_val_tune.json'}")
+    tuning_out_path = output_dir / "tuning_val_tune.json"
+    if args.reuse_tuning is None or Path(args.reuse_tuning).resolve() != tuning_out_path.resolve():
+        tuning_out_path.write_text(
+            json.dumps(tuning_report, indent=2, default=_json_default), encoding="utf-8"
+        )
+        print(f"Wrote {tuning_out_path}")
 
     l1_damping = float(v4_cfg.get("l1_damping", 0.85))
     online_n = int(v4_cfg.get("online_benchmark_queries", 100))
     if args.smoke:
         online_n = min(online_n, 32)
 
-    print("Evaluating 9 systems on val_check...")
-    val_check_res = evaluate_v4_systems_on_batches(
-        batches=val_check_batches,
-        base_cfg=cfg,
-        store=store,
-        asker_by_qid=asker_by_qid,
-        get_bm25_texts=get_bm25_texts,
-        selected=selected,
-        l1_damping=l1_damping,
-        include_raw_hits=False,
-    )
-    val_check_payload = {
-        "split": "val_check",
-        "selected": selected,
-        **_strip_per_query(val_check_res),
-    }
-    (output_dir / "val_check_metrics.json").write_text(
-        json.dumps(val_check_payload, indent=2, default=_json_default), encoding="utf-8"
-    )
-    print(f"Wrote {output_dir / 'val_check_metrics.json'}")
+    if not args.skip_val_check:
+        print("Evaluating 9 systems on val_check...")
+        val_check_res = evaluate_v4_systems_on_batches(
+            batches=val_check_batches,
+            base_cfg=cfg,
+            store=store,
+            asker_by_qid=asker_by_qid,
+            get_bm25_texts=get_bm25_texts,
+            selected=selected,
+            l1_damping=l1_damping,
+            include_raw_hits=False,
+        )
+        val_check_payload = {
+            "split": "val_check",
+            "selected": selected,
+            **_strip_per_query(val_check_res),
+        }
+        (output_dir / "val_check_metrics.json").write_text(
+            json.dumps(val_check_payload, indent=2, default=_json_default), encoding="utf-8"
+        )
+        print(f"Wrote {output_dir / 'val_check_metrics.json'}")
 
     print("Evaluating 9 systems + raw HITS diagnostic on test_main...")
     test_res = evaluate_v4_systems_on_batches(
@@ -1869,23 +1958,24 @@ def main(argv: list[str] | None = None) -> None:
     _write_test_csv_exports(output_dir, test_res, hypotheses, segments_res)
     print(f"Wrote test_main JSON and CSV outputs to {output_dir}")
 
-    print("Running online serving latency benchmark & worked path-explainability on 2022-01...")
-    online_payload = (
-        run_online_benchmark_and_explain(
-            jan_batch=test_batches[0],
-            base_cfg=cfg,
-            store=store,
-            get_bm25_texts=get_bm25_texts,
-            selected=selected,
-            online_benchmark_queries=online_n,
+    if not args.skip_online_benchmark:
+        print("Running online serving latency benchmark & worked path-explainability on 2022-01...")
+        online_payload = (
+            run_online_benchmark_and_explain(
+                jan_batch=test_batches[0],
+                base_cfg=cfg,
+                store=store,
+                get_bm25_texts=get_bm25_texts,
+                selected=selected,
+                online_benchmark_queries=online_n,
+            )
+            if test_batches
+            else {}
         )
-        if test_batches
-        else {}
-    )
-    (output_dir / "online_latency_and_explain.json").write_text(
-        json.dumps(online_payload, indent=2, default=_json_default), encoding="utf-8"
-    )
-    print(f"Wrote {output_dir / 'online_latency_and_explain.json'}")
+        (output_dir / "online_latency_and_explain.json").write_text(
+            json.dumps(online_payload, indent=2, default=_json_default), encoding="utf-8"
+        )
+        print(f"Wrote {output_dir / 'online_latency_and_explain.json'}")
     print(f"Done in {time.perf_counter() - t_start:.1f}s.")
 
 

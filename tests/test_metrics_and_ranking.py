@@ -112,3 +112,24 @@ def test_graded_ndcg_gini_and_holm_correction() -> None:
     assert holm["H2"] == (pytest.approx(0.06), False)
     assert holm["H3"] == (pytest.approx(0.08), False)
     assert holm["H4"] == (pytest.approx(0.50), False)
+
+
+def test_deeper_cutoffs_ndcg30_ndcg50_recall50_mrr50() -> None:
+    """Verify multi-cutoff evaluation (NDCG@10/30/50, Recall@5/10/50, MRR@10/50)."""
+    ranked = np.arange(1, 51, dtype=np.int64)[None, :]
+    metrics = evaluate_ranked_user_ids(
+        ranked_user_ids=ranked,
+        query_ground_truth=[{35: 2}],
+        k_ndcg=(10, 30, 50),
+        k_recall=(5, 10, 50),
+        k_mrr=(10, 50),
+    )
+    assert metrics["ndcg@10"][0] == pytest.approx(0.0)
+    assert metrics["ndcg@30"][0] == pytest.approx(0.0)
+    assert metrics["ndcg@50"][0] > 0.0
+    assert metrics["recall@5"][0] == pytest.approx(0.0)
+    assert metrics["recall@10"][0] == pytest.approx(0.0)
+    assert metrics["recall@50"][0] == pytest.approx(1.0)
+    assert metrics["mrr@10"][0] == pytest.approx(0.0)
+    assert metrics["mrr@50"][0] == pytest.approx(1.0 / 35.0)
+

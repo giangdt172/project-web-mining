@@ -1,4 +1,4 @@
-# Graph-Centric Expert Recommendation on Stack Overflow
+# Quality-Aware Expert Recommendation on Stack Overflow via Heterogeneous Graph Mining
 
 Point-in-time, quality-aware expert recommendation for Stack Overflow using **Absorbing Personalized PageRank (H-PPR)** on a heterogeneous `Tag → Question → User → Tag` graph with BM25 similar-question entry seeds.
 
@@ -15,8 +15,8 @@ Given a newly posted Stack Overflow question (initial title, body text, and tags
 - **Exact Online Serving & Path Explainability:** Linear per-tag caching serves single queries in `84.05 ms` median CPU latency (`max_abs_diff = 1.82e-10` vs. batched PPR) and decomposes every score into exact Hop-1, Hop-2, and multi-hop path contributions.
 
 **Headline Test Results (`2022-01`–`2022-08`, `9,687` queries):**
-- **Proposed Method (Graph-Centric H-PPR):** **`0.2497` NDCG@10**, `0.2859` Recall@5, `0.3315` Recall@10, `0.2299` MRR@10, `0.7397` Top-1% Load Share.
-- **Baselines:** Bayesian User–Tag Quality (`0.2413`, `0.9282` Top-1% Share), Recency-Weighted Tag Activity (`0.2145`), and Global PageRank (`0.0424`). All gains are Holm-significant ($p = 0.0005$), winning `8/8` test months while cutting Top-1% expert load share by `18.9` percentage points.
+- **Proposed Method (Graph-Centric H-PPR):** **`0.2497` NDCG@10** (`0.2673` NDCG@30, `0.2748` NDCG@50), `0.2859` Recall@5, `0.3315` Recall@10, `0.4438` Recall@50, `0.2299` MRR@10 (`0.2355` MRR@50), `0.7397` Top-1% Load Share.
+- **Baselines:** Bayesian User–Tag Quality (`0.2413` NDCG@10, `0.2720` NDCG@50, `0.9282` Top-1% Share), Recency-Weighted Tag Activity (`0.2145` NDCG@10), and Global PageRank (`0.0424` NDCG@10). All rank-weighted gains are Holm-significant ($p = 0.0005$), winning `8/8` test months while cutting Top-1% expert load share by `18.9` percentage points.
 
 ## Repository Structure
 
@@ -97,10 +97,10 @@ For a quick end-to-end smoke check (1 month per split, $\le 64$ queries/month, s
 uv run python scripts/run_link_analysis_v4.py --config configs/link_analysis_v4.yaml --output-dir /tmp/v4_smoke --smoke --skip-tuning
 ```
 
-Generated artifacts in `results/`:
+Key result files in `results/`:
+- [`results/results.md`](results/results.md) — Formatted summary containing the main baseline comparison and component ablation tables (`@10`, `@30`, `@50`).
 - `tuning_val_tune.json` — Staged hyperparameter sweeps (`2021-07`–`2021-10`, `5,378` queries) and selected values.
-- `val_check_metrics.json` — Held-out validation audit (`2021-11`–`2021-12`, `2,569` queries).
-- `test_main_metrics.json`, `test_main_summary.csv`, `test_main_hypotheses.csv`, `test_main_segments.csv`, `test_main_monthly.csv` — Full `2022-01`–`2022-08` (`9,687` queries) metrics, Holm-corrected significance tests, segment breakdowns, and monthly stability tables.
+- `test_main_summary.csv` & `test_main_hypotheses.csv` — Full `2022-01`–`2022-08` (`9,687` queries) metrics (`NDCG@10/30/50`, `Recall@5/10/50`, `MRR@10/50`, load share) and Holm-corrected paired significance tests.
 - `online_latency_and_explain.json` — Single-query CPU latency (`p50`/`p95`), exactness verification vs. batched PPR, and the worked path-explainability output.
 
 ## Running Tests

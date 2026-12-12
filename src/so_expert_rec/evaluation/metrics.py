@@ -16,6 +16,10 @@ class EvaluationSummary:
     mrr_at_10: float
     top1pct_slot_share: float
     gini_top5: float
+    ndcg_at_30: float = 0.0
+    ndcg_at_50: float = 0.0
+    recall_at_50: float = 0.0
+    mrr_at_50: float = 0.0
 
 
 def _discounts(k: int) -> np.ndarray:
@@ -87,9 +91,9 @@ def mrr_at_k(
 def evaluate_ranked_user_ids(
     ranked_user_ids: np.ndarray,
     query_ground_truth: list[dict[int, int]],
-    k_ndcg: int = 10,
+    k_ndcg: int | tuple[int, ...] = 10,
     k_recall: tuple[int, ...] = (5, 10),
-    k_mrr: int = 10,
+    k_mrr: int | tuple[int, ...] = 10,
 ) -> dict[str, np.ndarray]:
     """Compute per-query NDCG@k, Recall@k, and MRR@k against FULL ground truth (Section 9.1).
 
@@ -103,13 +107,16 @@ def evaluate_ranked_user_ids(
         raise ValueError("ranked_user_ids rows must match query_ground_truth length.")
 
     max_k = ranked.shape[1]
-    ndcg_arr = np.zeros(n_queries, dtype=np.float64)
-    mrr_arr = np.zeros(n_queries, dtype=np.float64)
-    recall_arrs = {k: np.zeros(n_queries, dtype=np.float64) for k in k_recall}
+    ndcg_ks = (int(k_ndcg),) if isinstance(k_ndcg, int) else tuple(int(k) for k in k_ndcg)
+    mrr_ks = (int(k_mrr),) if isinstance(k_mrr, int) else tuple(int(k) for k in k_mrr)
+    recall_ks = tuple(int(k) for k in k_recall)
 
-    k_n = min(int(k_ndcg), max_k)
-    k_m = min(int(k_mrr), max_k)
-    disc_n = _discounts(k_n)
+    ndcg_arrs = {k: np.zeros(n_queries, dtype=np.float64) for k in ndcg_ks}
+    mrr_arrs = {k: np.zeros(n_queries, dtype=np.float64) for k in mrr_ks}
+    recall_arrs = {k: np.zeros(n_queries, dtype=np.float64) for k in recall_ks}
+
+    max_ndcg_k = min(max(ndcg_ks, default=0), max_k)
+    disc_all = _discounts(max_ndcg_k) if max_ndcg_k > 0 else np.empty(0, dtype=np.float64)
 
     for i, gt in enumerate(query_ground_truth):
         pos_rels = sorted((rel for rel in gt.values() if rel > 0), reverse=True)
@@ -118,29 +125,42 @@ def evaluate_ranked_user_ids(
             continue
 
         row = ranked[i]
-        # Graded NDCG@k_ndcg
-        rels_ranked = np.fromiter((gt.get(int(u), 0) for u in row[:k_n]), dtype=np.float64, count=k_n)
-        dcg = float(np.dot(np.power(2.0, rels_ranked) - 1.0, disc_n))
-        ideal = np.asarray(pos_rels[:k_n], dtype=np.float64)
-        idcg = float(np.dot(np.power(2.0, ideal) - 1.0, disc_n[: len(ideal)]))
-        ndcg_arr[i] = (dcg / idcg) if idcg > 0.0 else 0.0
+        # Graded NDCG@k for each requested cutoff
+        if max_ndcg_k > 0:
+            rels_prefix = np.fromiter(
+                (gt.get(int(u), 0) for u in row[:max_ndcg_k]),
+                dtype=np.float64,
+                count=max_ndcg_k,
+            )
+            gains_prefix = np.power(2.0, rels_prefix) - 1.0
+            for k in ndcg_ks:
+                k_eff = min(k, max_k)
+                if k_eff <= 0:
+                    continue
+                dcg = float(np.dot(gains_prefix[:k_eff], disc_all[:k_eff]))
+                ideal = np.asarray(pos_rels[:k_eff], dtype=np.float64)
+                idcg = float(np.dot(np.power(2.0, ideal) - 1.0, disc_all[: len(ideal)]))
+                ndcg_arrs[k][i] = (dcg / idcg) if idcg > 0.0 else 0.0
 
         # Recall@k
-        for k in k_recall:
-            kk = min(int(k), max_k)
+        for k in recall_ks:
+            kk = min(k, max_k)
             hits = sum(1 for u in row[:kk] if gt.get(int(u), 0) > 0)
             recall_arrs[k][i] = hits / float(n_pos)
 
-        # MRR@k_mrr
-        for rank_idx in range(k_m):
-            if gt.get(int(row[rank_idx]), 0) > 0:
-                mrr_arr[i] = 1.0 / float(rank_idx + 1)
-                break
+        # MRR@k
+        for k in mrr_ks:
+            k_eff = min(k, max_k)
+            for rank_idx in range(k_eff):
+                if gt.get(int(row[rank_idx]), 0) > 0:
+                    mrr_arrs[k][i] = 1.0 / float(rank_idx + 1)
+                    break
 
-    out: dict[str, np.ndarray] = {
-        f"ndcg@{k_ndcg}": ndcg_arr,
-        f"mrr@{k_mrr}": mrr_arr,
-    }
+    out: dict[str, np.ndarray] = {}
+    for k, arr in ndcg_arrs.items():
+        out[f"ndcg@{k}"] = arr
+    for k, arr in mrr_arrs.items():
+        out[f"mrr@{k}"] = arr
     for k, arr in recall_arrs.items():
         out[f"recall@{k}"] = arr
     return out

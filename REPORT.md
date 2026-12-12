@@ -1,7 +1,7 @@
 # Graph-Centric Expert Recommendation on Stack Overflow
 
 **Code & Configuration:** [link_analysis_v4.yaml](file:///home/webmining/project-web-mining/configs/link_analysis_v4.yaml), [builder.py](file:///home/webmining/project-web-mining/src/so_expert_rec/graph/builder.py), [ppr.py](file:///home/webmining/project-web-mining/src/so_expert_rec/graph/ppr.py), [walks.py](file:///home/webmining/project-web-mining/src/so_expert_rec/graph/walks.py), [snapshot.py](file:///home/webmining/project-web-mining/src/so_expert_rec/features/snapshot.py), [run_link_analysis_v4.py](file:///home/webmining/project-web-mining/scripts/run_link_analysis_v4.py)  
-**Experiment Artifacts:** [test_main_summary.csv](file:///home/webmining/project-web-mining/results/test_main_summary.csv), [test_main_hypotheses.csv](file:///home/webmining/project-web-mining/results/test_main_hypotheses.csv), [test_main_segments.csv](file:///home/webmining/project-web-mining/results/test_main_segments.csv), [test_main_monthly.csv](file:///home/webmining/project-web-mining/results/test_main_monthly.csv), [online_latency_and_explain.json](file:///home/webmining/project-web-mining/results/online_latency_and_explain.json)
+**Experiment Artifacts:** [results.md](file:///home/webmining/project-web-mining/results/results.md), [test_main_summary.csv](file:///home/webmining/project-web-mining/results/test_main_summary.csv), [test_main_hypotheses.csv](file:///home/webmining/project-web-mining/results/test_main_hypotheses.csv), [tuning_val_tune.json](file:///home/webmining/project-web-mining/results/tuning_val_tune.json), [online_latency_and_explain.json](file:///home/webmining/project-web-mining/results/online_latency_and_explain.json)
 
 ---
 
@@ -132,36 +132,36 @@ We compare our **Proposed Method (Graph-Centric H-PPR)** against **3 simple, dis
 
 #### Table 1: Main Test Results (`2022-01`–`2022-08`, `N = 9,687` Unfiltered Queries)
 
-| Method | NDCG@10 | Recall@5 | Recall@10 | MRR@10 | Top-1% Load Share | Gini Top-5 | $\Delta$ NDCG@10 vs. Ours |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Global PageRank (ExpertiseRank)** | `0.0424` | `0.0636` | `0.0797` | `0.0312` | `1.0000` | `0.9998` | `+0.2072` ($p = 0.0005$) |
-| **Recency-Weighted Tag Activity** | `0.2145` | `0.2427` | `0.2951` | `0.1951` | `0.9506` | `0.9955` | `+0.0352` ($p = 0.0005$) |
-| **Bayesian User–Tag Quality** | `0.2413` | `0.2741` | `0.3256` | `0.2214` | `0.9282` | `0.9935` | `+0.0084` ($p = 0.0005$) |
-| **Proposed Method (Graph-Centric H-PPR)** | **`0.2497`** | **`0.2859`** | **`0.3315`** | **`0.2299`** | **`0.7397`** | **`0.9637`** | **—** |
+| Method | NDCG@10 | NDCG@30 | NDCG@50 | Recall@10 | Recall@50 | MRR@10 | MRR@50 | Top-1% Load Share |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Global PageRank (ExpertiseRank)** | `0.0424` | `0.0541` | `0.0613` | `0.0797` | `0.1679` | `0.0312` | `0.0350` | `1.0000` |
+| **Recency-Weighted Tag Activity** | `0.2145` | `0.2397` | `0.2484` | `0.2951` | `0.4450` | `0.1951` | `0.2024` | `0.9506` |
+| **Bayesian User–Tag Quality** | `0.2413` | `0.2645` | `0.2720` | `0.3256` | **`0.4611`** | `0.2214` | `0.2281` | `0.9282` |
+| **Proposed Method (Graph-Centric H-PPR)** | **`0.2497`** | **`0.2673`** | **`0.2748`** | **`0.3315`** | `0.4438` | **`0.2299`** | **`0.2355`** | **`0.7397`** |
 
 **Key Findings from Table 1:**
-- **Pure Link Analysis Beats Every Baseline Without Score Fusion:** The Proposed Method achieves `0.2497` NDCG@10 and `0.2299` MRR@10, beating Global PageRank (`+0.2072`), Recency-Weighted Tag Activity (`+0.0352`, `+16.4%` relative), and the strong flat Bayesian User–Tag Quality baseline (`+0.0084`, 95% CI `[+0.0050, +0.0117]`, Holm $p = 0.0005$) without neural embeddings, LightGBM, or linear score fusion.
-- **Temporal Consistency Across All Months & Splits:** From [test_main_monthly.csv](file:///home/webmining/project-web-mining/results/test_main_monthly.csv) and [val_check_metrics.json](file:///home/webmining/project-web-mining/results/val_check_metrics.json), our method beats all three baselines in **`8/8` test months** (`+0.0054` to `+0.0152` NDCG@10 margin over Bayesian User–Tag Quality, including `+0.0152` in `2022-07` and `+0.0085` in `2022-08`) and generalizes consistently on the held-out validation audit (`2021-11`–`2021-12`, `N = 2,569`: **`0.2438`** vs. `0.2341`).
-- **Stronger Robustness on Emerging Experts & Warm Queries:** In [test_main_segments.csv](file:///home/webmining/project-web-mining/results/test_main_segments.csv), `20.8%` of queries (`2,019`) are solved by zero-history `cold_start` users outside the 365-day active pool (scoring `0.0000` across all methods). Across the `7,668` warm queries, our method achieves **`0.3154` vs. `0.3048`** NDCG@10; it improves over Bayesian User–Tag Quality by **`2.58×`** on low-history contributors (`1–4` past answers, `N = 1,411`: `0.0486` vs. `0.0188`) and **`+35.0%`** on moderate-history experts (`5–19` past answers, `N = 1,564`: `0.1060` vs. `0.0785`), while matching it on frequent experts ($\ge 20$ answers, `N = 4,693`: `0.4654` vs. `0.4662` NDCG@10; higher MRR@10 `0.4340` vs. `0.4332`).
+- **Pure Link Analysis Leads All Rank-Weighted Metrics & Cutoffs:** Without neural embeddings, LightGBM, or score fusion, the Proposed Method wins **NDCG@10 (`0.2497`), NDCG@30 (`0.2673`), NDCG@50 (`0.2748`), Recall@5 (`0.2859` vs. `0.2741`), Recall@10 (`0.3315`), MRR@10 (`0.2299`), and MRR@50 (`0.2355`)**, beating Global PageRank (`+0.2072` NDCG@10), Recency-Weighted Tag Activity (`+0.0352`), and Bayesian User–Tag Quality (`+0.0084`, 95% CI `[+0.0050, +0.0117]`, all Holm $p = 0.0005$).
+- **Top-of-List Precision vs. Deep-Tail Recall Trade-Off at `@50`:** While our method holds a consistent advantage on top-rank quality (`NDCG@10..50` and `MRR@10..50`), Bayesian User–Tag Quality achieves higher `Recall@50` (`0.4611` vs. `0.4438`). This happens because broad tag-level smoothing casts a wider tail across ranks 20–50 for frequent veterans (`many_history` `Recall@50 = 0.8065` vs. `0.7651`), whereas BM25 `top_k = 50` question seeding focuses probability mass sharply into ranks 1–10 (while still winning `few_history` `Recall@50`: `0.1479` vs. `0.1043`).
+- **Temporal Consistency & Warm-User Robustness:** Our method beats all three baselines in **`8/8` test months** (`+0.0054` to `+0.0152` NDCG@10 over Bayesian User–Tag Quality) and on the validation audit (`2021-11`–`2021-12`, `N = 2,569`: **`0.2438`** vs. `0.2341`). Across the `7,668` warm queries (excluding `2,019` `cold_start` queries capped at `0.0000`), it reaches **`0.3154` vs. `0.3048` NDCG@10** (`0.3377` vs. `0.3341` NDCG@30, `0.3472` vs. `0.3436` NDCG@50, `0.2975` vs. `0.2881` MRR@50), beating Bayesian User–Tag Quality by **`2.58×`** on low-history contributors (`1–4` answers: `0.0486` vs. `0.0188`) and **`+35.0%`** on moderate-history experts (`5–19` answers: `0.1060` vs. `0.0785`), while matching it on frequent experts ($\ge 20$ answers: `0.4654` vs. `0.4662` NDCG@10; higher MRR@10 `0.4340` vs. `0.4332`).
 - **Balanced Recommendation Load & Fast Online Serving:** Flat and global baselines send `92.8%`–`100%` of Top-5 slots to the Top-1% elite contributors, whereas our graph walk cuts `Top-1% Load Share` to **`74.0%`** (`-18.9` percentage points) and reduces `Gini Top-5` from `0.9935` to `0.9637`. Using the precomputed per-tag cache (`150.08 s` offline build on `2022-01`), online single-query CPU inference runs in **`p50 = 84.05 ms` (`p95 = 125.48 ms`)**, matching batched PPR within `max_abs_diff = 1.82e-10`.
 
 ### 5.2 Method Component Breakdown (Ablation Study)
 
 #### Table 2: Step-by-Step Graph Component Ablation (`test_main`, `N = 9,687`)
 
-| Variant / Design Choice | NDCG@10 | MRR@10 | Top-1% Load Share | Step $\Delta$ NDCG@10 | 95% Bootstrap CI | Holm $p$-value |
-|---|---:|---:|---:|---:|---|---:|
-| **Base Unweighted Graph PPR** ($d = 0.5$, tag-only) | `0.1977` | `0.1749` | `0.7869` | — | — | — |
-| **`+` Temporal, Specific & Answered-Only `Tag → Question`** | `0.2274` | `0.2064` | **`0.6538`** | **`+0.0297`** | `[+0.0255, +0.0338]` | `0.0004` |
-| **`+` Undecayed Quality `Question → User`, $\kappa_0$ & Uniform Seed** | `0.2414` | `0.2214` | `0.7355` | **`+0.0141`** | `[+0.0117, +0.0161]` | `0.0004` |
-| **`+` Competition `User → User` ($\eta = 0.05$, diagnostic)** | `0.2419` | `0.2217` | `0.7371` | `+0.0004` | `[+0.0002, +0.0007]` | `0.0019` |
-| **`+` BM25 Similar-Question Seeds ($\gamma = 0.1$, Final Model)** | **`0.2497`** | **`0.2299`** | `0.7397` | **`+0.0078`** *(vs. $+0.0082$ w/o $P_{UU}$)* | `[+0.0061, +0.0095]` | `0.0004` |
+| Variant / Design Choice | NDCG@10 | NDCG@30 | NDCG@50 | Recall@50 | MRR@50 | Step $\Delta$ NDCG@10 | Holm $p$ |
+|---|---:|---:|---:|---:|---:|---|---:|
+| **Base Unweighted Graph PPR** ($d = 0.5$, tag-only) | `0.1977` | `0.2174` | `0.2239` | `0.4037` | `0.1808` | — | — |
+| **`+` Temporal, Specific & Answered-Only `Tag → Question`** | `0.2274` | `0.2481` | `0.2555` | `0.4387` | `0.2126` | **`+0.0297`** (`[+0.0255, +0.0338]`) | `0.0004` |
+| **`+` Undecayed Quality `Question → User`, $\kappa_0$ & Uniform Seed** | `0.2414` | `0.2626` | `0.2698` | `0.4511` | `0.2275` | **`+0.0141`** (`[+0.0117, +0.0161]`) | `0.0004` |
+| **`+` Competition `User → User` ($\eta = 0.05$, diagnostic)** | `0.2419` | `0.2627` | `0.2702` | **`0.4518`** | `0.2278` | `+0.0004` (`[+0.0002, +0.0007]`) | `0.0019` |
+| **`+` BM25 Similar-Question Seeds ($\gamma = 0.1$, Final Model)** | **`0.2497`** | **`0.2673`** | **`0.2748`** | `0.4438` | **`0.2355`** | **`+0.0078`** *(+$0.0082$ w/o $P_{UU}$)* | `0.0004` |
 
 **Key Findings from Table 2:**
-- **Fixing `Tag → Question` Delivers the Largest Gain (`+0.0297`):** Restricting `Tag → Question` transitions to answered questions weighted by $\exp(-\Delta t / \tau) / |\mathrm{tags}(q)|$ turns an underperforming unweighted walk (`0.1977`) into `0.2274`, already surpassing Recency-Weighted Tag Activity (`0.2145`) while preserving low load concentration (`0.6538`).
-- **Decoupled Quality + Stationary $\kappa_0$ + Uniform Seed Matches Bayesian `E_prod` Purely via Walks (`+0.0141`):** Keeping intrinsic answer quality undecayed on $P_{QU}$ with $\kappa_0 = 1.0 \cdot \mathrm{median}(q)$ preserves discrimination between 0-vote and accepted answers, and setting `tag_seed_idf_alpha = 0.0` eliminates double-IDF over-penalization (`+0.0103` on validation tuning over $\alpha = 1.0$), bringing pure tag-seeded PPR to `0.2414` (matching Bayesian User–Tag Quality `0.2413`).
-- **Validation Parsimony Rightly Drops Competition `User → User` ($\eta = 0.0$):** Although $\eta = 0.05$ yields a tiny `+0.0004` gain on test (`9,687` queries), on validation tuning (`5,378` queries) it failed the CI gate (`+0.00010`, CI `[-0.00040, +0.00064]`, $p = 0.706$) while slowing batch PPR by `~3×` (`38.63 ms` vs. `12.78 ms`/query). Dropping $\eta = 0.0$ keeps the final system fast and simple.
-- **Secondary BM25 Question Seeds Add Clean Lexical Recall (`+0.0082` over the $\eta = 0$ graph):** Injecting $\gamma = 0.1$ restart mass on the top-50 answered BM25 hits boosts NDCG@10 from `0.2414` to `0.2497` (`95% CI [+0.0066, +0.0100]`, $p = 0.0001$), recovering niche experts whose specific past solutions match the query text.
+- **Fixing `Tag → Question` Delivers the Largest Gain (`+0.0297` NDCG@10, `+0.0350` Recall@50):** Restricting `Tag → Question` transitions to answered questions weighted by $\exp(-\Delta t / \tau) / |\mathrm{tags}(q)|$ turns an underperforming unweighted walk (`0.1977`) into `0.2274` while slashing Top-1% load concentration to `0.6538`.
+- **Decoupled Quality + Stationary $\kappa_0$ + Uniform Seed Matches Bayesian `E_prod` Purely via Walks (`+0.0141` NDCG@10, `+0.0124` Recall@50):** Keeping intrinsic answer quality undecayed on $P_{QU}$ with $\kappa_0 = 1.0 \cdot \mathrm{median}(q)$ preserves discrimination between 0-vote and accepted answers, and setting `tag_seed_idf_alpha = 0.0` eliminates double-IDF over-penalization (`+0.0103` on validation tuning over $\alpha = 1.0$), bringing pure tag-seeded PPR (`0.2414` NDCG@10, `0.4511` Recall@50) up to par with Bayesian User–Tag Quality (`0.2413`).
+- **Validation Parsimony Rightly Drops Competition `User → User` ($\eta = 0.0$):** Although $\eta = 0.05$ yields a tiny `+0.0004` gain on test (`9,687` queries), on validation tuning (`5,378` queries) it failed the CI gate (`+0.00010`, CI `[-0.00040, +0.00064]`, $p = 0.706$) while slowing batch PPR by `~3×` (`40.06 ms` vs. `13.05 ms`/query on test). Dropping $\eta = 0.0$ keeps the final system fast and simple.
+- **Secondary BM25 Question Seeds Sharpen Top-Rank Accuracy (`+0.0082` NDCG@10 & `+0.0079` MRR@50 over $\eta = 0$):** Injecting $\gamma = 0.1$ restart mass on the top-50 answered BM25 hits lifts NDCG@10 from `0.2414` to `0.2497` (`95% CI [+0.0066, +0.0100]`, $p = 0.0001$), `NDCG@30` to `0.2673`, and `NDCG@50` to `0.2748`, trading a small tail reduction in `Recall@50` (`0.4511 → 0.4438`) for substantially better top-rank expert precision.
 
 ---
 
