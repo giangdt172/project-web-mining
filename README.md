@@ -1,103 +1,110 @@
-# Quality-Aware Expert Recommendation via Heterogeneous Graph Mining
+# Graph-Centric Expert Recommendation on Stack Overflow
 
-Project scaffold based on [`docs/stack_overflow_quality_aware_expert_recommendation_v3.md`](docs/stack_overflow_quality_aware_expert_recommendation_v3.md).
+Point-in-time, quality-aware expert recommendation for Stack Overflow using **Absorbing Personalized PageRank (H-PPR)** on a heterogeneous `Tag → Question → User → Tag` graph with BM25 similar-question entry seeds.
 
-## Overview
+See [REPORT.md](REPORT.md) for the full methodology, figures, experimental results, and worked path explanation, and [docs/design_v4_link_analysis.md](docs/design_v4_link_analysis.md) for the technical design specification.
 
-Given a new Stack Overflow question (initial title, body, tags) posted at time $t_0$, rank eligible users by their likelihood of posting a *useful* answer using only point-in-time information available before $t_0$.
+## About the Project
 
-Core architecture:
-- **User–tag expertise table** (`E_sum` / `E_prod` with horizon-capped answer quality and answer-level recency decay)
-- **Heterogeneous `Tag → Question → User → Tag` graph** scored via absorbing batched Personalized PageRank (PPR) with leak mass $\kappa$
-- **Optional text retrieval** (BM25 / dense / hybrid) for question-seed restarts and `TextSim`
-- **Optional LTR (B7)** with LightGBM LambdaRank and temporal availability features
+Given a newly posted Stack Overflow question (initial title, body text, and tags at creation time), the system ranks eligible active answerers (`365`-day cluster activity window, excluding the asker) using only strictly historical data predating the question's month (`< YYYY-MM-01 00:00 UTC`):
 
-## Project Layout
+- **Temporal, Tag-Specific & Answered-Only `Tag → Question` ($P_{TQ}$):** Weights answered historical questions by $\exp(-\Delta t / \tau) / |\mathrm{tags}(q)|$, preventing dead-end probability loss into unanswered questions (`42.3%` in recent months) and focusing walks on active domain experts.
+- **Undecayed Intrinsic Quality `Question → User` ($P_{QU}$) + Stationary Leak ($\kappa_0$):** Separates answer quality $q(a; M)$ from recency decay so vote and acceptance signals stay sharp across both recent single-answer questions and multi-year archives.
+- **Time-Decayed `User → Tag` ($\tilde{P}_{UT}$):** Row-normalizes decayed user–tag expertise directly without redundant IDF multiplication.
+- **BM25 Secondary Entry Seeds ($Q_{\text{ret}}$):** Retrieves top-`50` answered historical questions via point-in-time BM25 to inject targeted question-level evidence directly into the random walk.
+- **Exact Online Serving & Path Explainability:** Linear per-tag caching serves single queries in `84.05 ms` median CPU latency (`max_abs_diff = 1.82e-10` vs. batched PPR) and decomposes every score into exact Hop-1, Hop-2, and multi-hop path contributions.
+
+**Headline Test Results (`2022-01`–`2022-08`, `9,687` queries):**
+- **Proposed Method (Graph-Centric H-PPR):** **`0.2497` NDCG@10**, `0.2859` Recall@5, `0.3315` Recall@10, `0.2299` MRR@10, `0.7397` Top-1% Load Share.
+- **Baselines:** Bayesian User–Tag Quality (`0.2413`, `0.9282` Top-1% Share), Recency-Weighted Tag Activity (`0.2145`), and Global PageRank (`0.0424`). All gains are Holm-significant ($p = 0.0005$), winning `8/8` test months while cutting Top-1% expert load share by `18.9` percentage points.
+
+## Repository Structure
 
 ```text
 .
-├── configs/                 # Experiment, tuning grid, and ablation YAML configs
-├── data/                    # Raw XML dumps, interim Parquet, processed datasets, snapshots, embeddings
-├── docs/                    # Design specification (v3)
-├── notebooks/               # Exploratory analysis (horizon curves, volume checks, demo)
-├── reports/                 # Generated figures and evaluation tables
-├── scripts/                 # End-to-end milestone pipeline entrypoints (01–09)
-├── src/so_expert_rec/       # Core library
-│   ├── data/                # Streaming XML extraction, tag cluster, cleaning, labels, precompute
-│   ├── features/            # Answer quality, expertise matrices, availability, monthly snapshots
-│   ├── graph/               # Heterogeneous transition graph builder and absorbing batched PPR
-│   ├── retrieval/           # Per-snapshot BM25, dense prefix search, hybrid RRF & TextSim
-│   ├── models/              # Shared candidate pool, B0–B3 baselines, fusion (B4–B6), B7 LTR, explanations
-│   ├── evaluation/          # Metrics, bootstrap/randomization significance, staged tuning, analyses
-│   ├── viz/                 # Graph visualizations: PNG (matplotlib) + standalone interactive HTML
-│   └── demo/                # Optional FastAPI demo with cached per-tag PPR vectors
-└── tests/                   # Unit and leakage-invariant tests
+├── REPORT.md                           # Final project report (architecture, setup, results, worked example)
+├── pyproject.toml                      # Project metadata and dependencies
+├── configs/
+│   └── link_analysis_v4.yaml           # Experiment configuration, splits, and tuning grids
+├── data/
+│   ├── raw/                            # Stack Exchange XML / .7z dumps (gitignored)
+│   ├── interim/                        # Filtered Parquet tables (gitignored)
+│   ├── processed/                      # Cleaned precomputed matrices & fixed-horizon labels (gitignored)
+│   └── snapshots/                      # Dependency-cached monthly graphs & BM25 indexes (gitignored)
+├── docs/
+│   └── design_v4_link_analysis.md      # Graph-centric link analysis specification
+├── results/                            # Committed metrics, tuning logs, and online latency outputs
+├── scripts/
+│   ├── 01_extract_and_validate.py      # Step 1: XML/Parquet extraction, sanity checks, fixed-horizon labels
+│   ├── 02_build_dataset.py             # Step 2: Precompute cumulative votes, tag weights, & eval queries
+│   └── run_link_analysis_v4.py         # Step 3: Tune on val_tune, evaluate val_check/test_main, benchmark
+├── src/so_expert_rec/
+│   ├── config.py                       # Typed YAML config loader & stage cache keys
+│   ├── data/                           # Streaming XML parser, tag clustering, cleaning, labels, precompute
+│   ├── features/                       # Point-in-time quality, expertise matrices, monthly snapshot builders
+│   ├── graph/                          # Block transition builder, absorbing PPR solver, PageRank/HITS/HKPR walks
+│   ├── retrieval/                      # Point-in-time BM25 question indexer
+│   ├── models/                         # Shared candidate pool & deterministic tie-breaking ranker
+│   └── evaluation/                     # Metrics, bootstrap/randomization significance, monthly query/segment loaders
+└── tests/                              # Unit and point-in-time leakage tests
 ```
 
-## Quickstart
+## Setup
+
+Requires **Python 3.10+** and [uv](https://docs.astral.sh/uv/) (plus `7z` / `p7zip-full` on `PATH` only if extracting `.7z` archives directly):
 
 ```bash
-# Create virtual environment and install base dependencies
-uv sync
-
-# Or with optional extras (dense, ltr, demo, dev)
-uv sync --all-extras
+uv sync --extra dev
 ```
 
-## Pipeline Milestones
+## How to Get & Prepare the Data
 
-1. `scripts/01_extract_and_validate.py` — Stream-parse XML dump to Parquet, score sanity check, horizon curves, monthly volume check.
-2. `scripts/02_build_dataset.py` — Tag cluster expansion, cleaning, initial `PostHistory` text views, fixed-horizon labels, cumulative votes.
-3. `scripts/03_build_snapshots.py` — Build dependency-cached monthly snapshots (`q_tau`, `E`, CSR graphs, BM25 indexes, optional embeddings).
-4. `scripts/04_run_tuning.py` — Staged tuning on validation months 1–4 and overfitting check / B7 comparison on months 5–6.
-5. `scripts/05_evaluate_test.py` — Single-touch frozen evaluation on main test (pre-Nov 2022) and distribution-shift test, with H1–H4 significance tests (pass `--b7-model` to also evaluate B7).
-6. `scripts/06_run_ablations_and_analyses.py` — Ablations, segment breakdowns, responded-vs-useful analysis, load concentration, and latency benchmarks (pass `--b7-model` to include B7 in segments).
-7. `scripts/07_visualize_graphs.py` — Visualize the cached heterogeneous transition graph (static PNG + interactive HTML). See [Graph Visualizations](#graph-visualizations).
-8. `scripts/08_train_ltr.py` — Train B7 (LightGBM LambdaRank + availability features) on validation months 1–4 and adopt or reject it against linear fusion on months 5–6. Needs `uv sync --extra dev --extra ltr`; see [milestone 7](docs/milestone_7_implementation.md).
-9. `scripts/09_run_demo.py` — Launch the FastAPI + minimal UI demo serving online recommendations with cached per-tag PPR and CC BY-SA 4.0 explanations. Needs `uv sync --extra dev --extra demo`; see [milestone 8](docs/milestone_8_implementation.md).
+All data files live under `data/` (gitignored). You can prepare `data/processed/so_bq/` using either raw Stack Exchange XML dumps or pre-exported Parquet tables.
 
-## Online Demo (Milestone 8)
+### Option A — From Raw Stack Exchange XML Dump (or `.7z`)
+
+1. Download a Stack Exchange / Stack Overflow data dump (`Posts.xml`, `Votes.xml`, `PostHistory.xml`, `Tags.xml`, and optional `TagSynonyms.xml`, or their `.7z` archives) into `data/raw/`.
+2. Run extraction/labeling and precomputation:
 
 ```bash
-uv sync --extra dev --extra demo
-uv run python scripts/09_run_demo.py --config reports/sample_ds/tables/tuned_milestone4_config.yaml --month 2021-12
+uv run python scripts/01_extract_and_validate.py --config configs/link_analysis_v4.yaml
+uv run python scripts/02_build_dataset.py --config configs/link_analysis_v4.yaml
 ```
 
-Open `http://127.0.0.1:8000` for the minimal UI, or query `GET /health`, `GET /api/tags`, and `POST /api/recommend`. See [milestone 8](docs/milestone_8_implementation.md) for details.
+### Option B — From Pre-Exported BigQuery Interim Parquet (`data/interim/so_bq/`)
 
-## Dataset Embeddings on Kaggle
-
-[`notebooks/08_kaggle_embed_dataset.ipynb`](notebooks/08_kaggle_embed_dataset.ipynb) creates MiniLM and BGE-small embeddings independently on Kaggle GPU. Upload `eval_queries.parquet` and `answer_tag_weights.npz` from the same processed dataset, set `INPUT_DIR`, and run the notebook. It exports date-sorted, L2-normalized float32 vectors, ID/date mappings, separate query vectors, model revisions, checksums, and resumable checkpoints.
-
-See [the preparation guide](docs/milestone_6_embedding_preparation.md) for input paths, Kaggle setup, outputs, and provenance limitations. Once the artifacts are unzipped, `scripts/04_run_tuning.py --milestone 6` compares BM25, dense and hybrid retrieval on validation and selects one.
-
-## Graph Visualizations
-
-`scripts/07_visualize_graphs.py` reads the **already cached** monthly graph snapshots (built by `scripts/03_build_snapshots.py`) and renders them. It never rebuilds a graph, so run step 3 first for the month you want.
+1. Place `questions.parquet`, `answers.parquet`, `votes.parquet`, `post_history.parquet`, and `cluster_tags.json` in `data/interim/so_bq/`.
+2. Validate, generate fixed-horizon labels, and precompute snapshot stores:
 
 ```bash
-# Everything, for the default config/month (reports/sample_ds, 2021-12)
-uv run python scripts/07_visualize_graphs.py
-
-# Choose the snapshot, the ego-network seed tag(s) and the PPR query tags
-uv run python scripts/07_visualize_graphs.py --month 2021-12 --tag pytorch --tag nlp --ppr-tags pytorch,tensorflow
-
-# Only the fully interactive explorer
-uv run python scripts/07_visualize_graphs.py --only explorer
+uv run python scripts/01_extract_and_validate.py --config configs/link_analysis_v4.yaml --from-interim
+uv run python scripts/02_build_dataset.py --config configs/link_analysis_v4.yaml
 ```
 
-Outputs go to `<reports_dir>/figures/graphs/` (e.g. `reports/sample_ds/figures/graphs/`); open `index.html` there to browse them.
+Both options produce `data/processed/so_bq/` (`eval_queries.parquet`, `labels.parquet`, `answers_index.parquet`, `cumulative_votes.npz`, `answer_tag_weights.npz`, `reputation_votes.npz`, `cluster_tags.json`, `vocab.json`).
 
-| Output | Formats | What it shows |
-|---|---|---|
-| `explorer_<month>.html` | HTML | **Fully interactive.** The whole graph is embedded and absorbing PPR is recomputed live in the browser: pick any seed tags, sliders for damping `d` / users / questions / tags-per-user, quality-weighted (B4w) vs. unweighted (B4) toggle, click to pin a node, double-click a tag to walk there, drag nodes, pan/zoom, shareable URL hash. |
-| `worked_example.{png,html}` | PNG + HTML | The Section 5.1 worked example (`Q1 → Alice 0.55, Bob 0.31, leak 0.14`, ...) built with the real `build_transition_graph`, including the absorbing κ-leak sink. |
-| `ego_<tag>_<month>.{png,html}` | PNG + HTML | `Tag → Question → User → Tag` ego-network around a tag: top-PPR users, the questions that feed them, and their top tags. |
-| `ppr_<month>.{png,html}` | PNG + HTML | PPR mass per walk step by node type, weighted vs. unweighted mass remaining (the absorbing leak), and a weighted-vs-unweighted top-user dumbbell. |
-| `overview_<month>.{png,html}` | PNG + HTML | Tag/user degree histograms, absorbed-mass histogram, one-lap tag→tag transition heatmap, and graph stat tiles. |
+## How to Reproduce Results
 
-The HTML files are self-contained (vanilla SVG + JS, no CDN or server needed), support light/dark themes, and every chart has a table view. All pages except the explorer are hover-and-inspect views of a fixed selection.
+Once `data/processed/so_bq/` is ready, run the full tuning, validation audit, 8-month test evaluation, ablation study, and online latency benchmark:
 
-Options: `--config` (default `reports/sample_ds/tables/tuned_milestone4_config.yaml`), `--month`, `--tag` (repeatable), `--ppr-tags`, `--top-users`, `--top-questions`, `--tags-per-user`, `--damping` (default `baselines.b4_damping`), `--only {worked,ego,ppr,overview,explorer}`, `--no-static`, `--no-html`, `--out`. The explorer is HTML-only and covers one snapshot month per file (embedded size is ~5 MB for `sample_ds`).
+```bash
+uv run python scripts/run_link_analysis_v4.py --config configs/link_analysis_v4.yaml --output-dir results
+```
 
-Implementation: `src/so_expert_rec/viz/` — `data.py` (renderer-agnostic payloads from the sparse graph), `static.py` (matplotlib), `interactive.py` + `template.html` / `explorer.html` / `_kit.{css,js}` (HTML). Tests: `tests/test_viz.py`.
+For a quick end-to-end smoke check (1 month per split, $\le 64$ queries/month, skipping hyperparameter sweep):
+
+```bash
+uv run python scripts/run_link_analysis_v4.py --config configs/link_analysis_v4.yaml --output-dir /tmp/v4_smoke --smoke --skip-tuning
+```
+
+Generated artifacts in `results/`:
+- `tuning_val_tune.json` — Staged hyperparameter sweeps (`2021-07`–`2021-10`, `5,378` queries) and selected values.
+- `val_check_metrics.json` — Held-out validation audit (`2021-11`–`2021-12`, `2,569` queries).
+- `test_main_metrics.json`, `test_main_summary.csv`, `test_main_hypotheses.csv`, `test_main_segments.csv`, `test_main_monthly.csv` — Full `2022-01`–`2022-08` (`9,687` queries) metrics, Holm-corrected significance tests, segment breakdowns, and monthly stability tables.
+- `online_latency_and_explain.json` — Single-query CPU latency (`p50`/`p95`), exactness verification vs. batched PPR, and the worked path-explainability output.
+
+## Running Tests
+
+```bash
+uv run pytest -q
+```
