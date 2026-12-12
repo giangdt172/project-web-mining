@@ -86,7 +86,7 @@ def run_build_dataset(config_path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
+    parser.add_argument("--config", type=Path, default=Path("configs/link_analysis_v4.yaml"))
     args = parser.parse_args()
     run_build_dataset(args.config)
 

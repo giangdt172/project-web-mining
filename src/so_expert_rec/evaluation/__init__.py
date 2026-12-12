@@ -1,1 +1,1 @@
-"""Evaluation metrics, hypothesis significance testing, staged tuning, and analyses (Section 9)."""
+"""Evaluation metrics, paired hypothesis testing, and monthly query/segment loaders."""

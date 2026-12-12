@@ -175,25 +175,23 @@ def _write_synthetic_dump(raw_dir: Path) -> None:
 
 
 def test_config_and_dependency_cache_keys() -> None:
-    cfg = load_config(Path("configs/default.yaml"))
-    assert cfg.tag_cluster.seed_tags == ("pytorch", "tensorflow", "keras", "cuda")
+    cfg = load_config(Path("configs/link_analysis_v4.yaml"))
+    assert "pytorch" in cfg.tag_cluster.seed_tags
     assert cfg.labels.answer_horizon_days == 7
     assert cfg.labels.vote_horizon_days == 30
 
     k_q1 = cache_key_for_stage("quality", cfg)
     k_g1 = cache_key_for_stage("graph", cfg)
     k_p1 = cache_key_for_stage("ppr", cfg)
-    k_f1 = cache_key_for_stage("fusion", cfg)
 
-    # Changing damping only invalidates ppr & fusion, not quality or graph
-    cfg_d = replace(cfg, graph=replace(cfg.graph, damping=0.7))
+    # Changing damping only invalidates ppr, not quality or graph
+    cfg_d = replace(cfg, graph=replace(cfg.graph, damping=0.85))
     assert cache_key_for_stage("quality", cfg_d) == k_q1
     assert cache_key_for_stage("graph", cfg_d) == k_g1
     assert cache_key_for_stage("ppr", cfg_d) != k_p1
-    assert cache_key_for_stage("fusion", cfg_d) != k_f1
 
-    # Changing kappa invalidates graph, ppr, fusion, not quality
-    cfg_k = replace(cfg, graph=replace(cfg.graph, kappa_multiplier=2.0))
+    # Changing kappa invalidates graph and ppr, not quality
+    cfg_k = replace(cfg, graph=replace(cfg.graph, kappa_multiplier=4.0))
     assert cache_key_for_stage("quality", cfg_k) == k_q1
     assert cache_key_for_stage("graph", cfg_k) != k_g1
 
@@ -420,9 +418,27 @@ def test_milestone1_streaming_from_single_site_7z_and_cli(tmp_path: Path) -> Non
     assert (tmp_path / "reports" / "figures" / "monthly_volumes.png").exists()
 
 
-def test_date_restricted_extraction_low_ram_and_compact_2019_config(tmp_path: Path) -> None:
-    """Verify date-bounded XML streaming, collect_kept_ids=False, and configs/compact_2019.yaml."""
-    compact_cfg = load_config(Path("configs/compact_2019.yaml"))
+def test_date_restricted_extraction_low_ram(tmp_path: Path) -> None:
+    """Verify date-bounded XML streaming, collect_kept_ids=False, and date-window split config."""
+    compact_yaml = tmp_path / "compact.yaml"
+    compact_yaml.write_text(
+        """
+splits:
+  history_start: "2018-01-01"
+  history_end: "2019-06-30"
+  val_tune_start: "2019-07-01"
+  val_tune_end: "2019-10-31"
+  val_check_start: "2019-11-01"
+  val_check_end: "2019-12-31"
+  test_main_start: "2020-01-01"
+  test_main_end: "2020-03-31"
+  test_shift_start: null
+  test_shift_end: null
+  restrict_extraction_to_splits: true
+""",
+        encoding="utf-8",
+    )
+    compact_cfg = load_config(compact_yaml)
     assert compact_cfg.splits.restrict_extraction_to_splits is True
     assert compact_cfg.splits.has_shift_test() is False
     assert compact_cfg.splits.test_shift_start is None

@@ -300,7 +300,7 @@ def run_milestone_1(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
+    parser.add_argument("--config", type=Path, default=Path("configs/link_analysis_v4.yaml"))
     parser.add_argument(
         "--no-expand",
         action="store_true",

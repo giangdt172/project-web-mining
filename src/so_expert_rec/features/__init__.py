@@ -1,1 +1,1 @@
-"""Point-in-time quality, user-tag expertise, availability, and snapshot builders (Sections 3–4, 7–8)."""
+"""Point-in-time answer quality, user-tag expertise matrices, and monthly graph snapshots."""

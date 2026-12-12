@@ -644,3 +644,68 @@ def score_question_ppr_on_pool(
             start, end, sub = _run_chunk(rng)
             out[start:end] = sub
     return out, has_q
+
+
+
+def build_restart_matrix_with_text_seeds(
+    pi_matrix: sparse.csr_matrix,
+    retrieved_q_indices: np.ndarray,
+    retrieved_q_scores: np.ndarray,
+    tag_offset: int,
+    question_offset: int,
+    num_nodes: int,
+    gamma: float = 0.4,
+) -> sparse.csc_matrix:
+    """Build sparse `(N, B)` PPR restart matrix combining tag and retrieved-question seeds.
+
+    For each query `i`:
+        `s_i = (1 - gamma) * sum_t pi_t e_t + gamma * sum_{q in N_K} sim_hat(q) e_q`
+    where `sim_hat` normalizes positive retrieved scores to sum to 1.
+    """
+    if not (0.0 <= gamma <= 1.0):
+        raise ValueError(f"gamma must be in [0, 1], got {gamma}")
+
+    n_queries = pi_matrix.shape[0]
+    if n_queries == 0:
+        return sparse.csc_matrix((num_nodes, 0), dtype=np.float64)
+
+    q_idx = np.asarray(retrieved_q_indices, dtype=np.int64)
+    q_scores = np.maximum(0.0, np.asarray(retrieved_q_scores, dtype=np.float64))
+    if q_idx.shape[0] != n_queries or q_scores.shape != q_idx.shape:
+        raise ValueError(
+            f"Retrieved shapes {q_idx.shape}/{q_scores.shape} incompatible with {n_queries} queries"
+        )
+
+    valid_q = (q_idx >= 0) & (q_scores > 0.0)
+    masked_scores = np.where(valid_q, q_scores, 0.0)
+    q_row_sums = masked_scores.sum(axis=1) if masked_scores.size else np.zeros(n_queries, dtype=np.float64)
+    pi_row_sums = np.asarray(pi_matrix.sum(axis=1)).ravel()
+
+    has_q = (q_row_sums > 0.0) & (gamma > 0.0)
+    has_t = pi_row_sums > 0.0
+
+    tag_scale = np.where(has_q, 1.0 - float(gamma), 1.0)
+    q_scale = np.where(has_q, np.where(has_t, float(gamma), 1.0), 0.0)
+
+    pi_coo = pi_matrix.tocoo()
+    tag_rows = pi_coo.col.astype(np.int64) + int(tag_offset)
+    tag_cols = pi_coo.row.astype(np.int64)
+    tag_data = pi_coo.data.astype(np.float64) * tag_scale[tag_cols]
+
+    nz_q_query, nz_q_pos = np.nonzero(valid_q & (q_scale[:, None] > 0.0))
+    if nz_q_query.size > 0:
+        q_rows = q_idx[nz_q_query, nz_q_pos] + int(question_offset)
+        q_cols = nz_q_query.astype(np.int64)
+        q_data = (
+            masked_scores[nz_q_query, nz_q_pos] / q_row_sums[nz_q_query]
+        ) * q_scale[nz_q_query]
+        all_rows = np.concatenate([tag_rows, q_rows])
+        all_cols = np.concatenate([tag_cols, q_cols])
+        all_data = np.concatenate([tag_data, q_data])
+    else:
+        all_rows, all_cols, all_data = tag_rows, tag_cols, tag_data
+
+    mat = sparse.csc_matrix((all_data, (all_rows, all_cols)), shape=(num_nodes, n_queries))
+    mat.sum_duplicates()
+    mat.eliminate_zeros()
+    return mat

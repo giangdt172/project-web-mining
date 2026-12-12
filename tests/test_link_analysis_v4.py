@@ -28,6 +28,7 @@ from so_expert_rec.features.snapshot import (
 from so_expert_rec.graph.builder import HeterogeneousGraph, build_transition_graph
 from so_expert_rec.graph.ppr import (
     build_per_tag_user_ppr_cache,
+    build_restart_matrix_with_text_seeds,
     compose_online_ppr,
     ppr_batch,
     score_question_ppr_on_pool,
@@ -40,7 +41,6 @@ from so_expert_rec.graph.walks import (
     hkpr_on_pool,
     khop_on_pool,
 )
-from so_expert_rec.retrieval.hybrid import build_restart_matrix_with_text_seeds
 
 
 def _make_synthetic_store_and_snapshot(

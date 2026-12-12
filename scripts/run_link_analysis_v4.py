@@ -17,7 +17,12 @@ import numpy as np
 from scipy import sparse
 
 from so_expert_rec.config import ExperimentConfig, config_to_dict, load_config
-from so_expert_rec.evaluation.analysis import build_query_segment_metadata, evaluate_segments
+from so_expert_rec.evaluation.eval_data import (
+    MonthlyEvalQueries,
+    build_query_segment_metadata,
+    evaluate_segments,
+    load_eval_queries_by_month,
+)
 from so_expert_rec.evaluation.metrics import (
     EvaluationSummary,
     compute_load_concentration,
@@ -29,7 +34,7 @@ from so_expert_rec.evaluation.significance import (
     apply_holm_correction,
     compare_systems_paired,
 )
-from so_expert_rec.evaluation.tuning import MonthlyEvalQueries, load_eval_queries_by_month
+from so_expert_rec.models.ranking import make_tie_break_keys, rank_candidates_with_tie_break
 from so_expert_rec.features.expertise import build_query_tag_weights
 from so_expert_rec.features.snapshot import (
     PrecomputedStore,
@@ -52,7 +57,6 @@ from so_expert_rec.graph.ppr import (
 )
 from so_expert_rec.graph.walks import decompose_ppr_paths, global_pagerank, hits_scores
 from so_expert_rec.models.candidates import build_shared_candidate_pool, compute_pool_ceilings
-from so_expert_rec.models.fusion import make_tie_break_keys, rank_candidates_with_tie_break
 from so_expert_rec.retrieval.bm25 import BM25SnapshotIndex, retrieve_bm25_batch
 
 V4_SYSTEMS: tuple[str, ...] = ("B2", "B3", "L1", "L2", "M0", "M1", "M2", "M3", "M4")

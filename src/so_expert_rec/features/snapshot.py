@@ -29,12 +29,6 @@ from so_expert_rec.retrieval.bm25 import (
     build_bm25_index,
     load_bm25_index,
 )
-from so_expert_rec.retrieval.dense import (
-    DenseEmbeddings,
-    load_dense_embeddings,
-    parse_retrieval_variant,
-)
-from so_expert_rec.retrieval.text import TextRetriever
 
 EPOCH_DATE = date(1970, 1, 1)
 
@@ -768,63 +762,6 @@ def build_or_load_bm25_snapshot(
 
     prefix_texts = question_bm25_texts[:q_end]
     return build_bm25_index(prefix_texts, index_dir=bm25_dir if use_cache else None)
-
-
-def load_configured_dense_embeddings(
-    config: ExperimentConfig,
-    processed_dir: Path,
-    store: PrecomputedStore,
-) -> DenseEmbeddings | None:
-    """Load and verify the embeddings `config.retrieval` needs (`None` for BM25)."""
-    _, dense_key = parse_retrieval_variant(config.retrieval.variant, config.retrieval.dense_model)
-    if dense_key is None:
-        return None
-    return load_dense_embeddings(
-        config.paths.embeddings_dir,
-        dense_key,
-        question_ids=store.question_ids,
-        question_days=store.question_days,
-        processed_dir=processed_dir,
-    )
-
-
-def build_text_retriever(
-    month: str,
-    config: ExperimentConfig,
-    processed_dir: Path,
-    snapshots_dir: Path,
-    store: PrecomputedStore,
-    question_bm25_texts: list[str] | None = None,
-    dense: DenseEmbeddings | None = None,
-    bm25_index: BM25SnapshotIndex | None = None,
-    use_cache: bool = True,
-) -> TextRetriever:
-    """Build the point-in-time retriever for `config.retrieval.variant` over `< YYYY-MM-01` questions.
-
-    Pass `dense` (from `load_configured_dense_embeddings`) to avoid re-verifying it every month.
-    """
-    uses_bm25, dense_key = parse_retrieval_variant(config.retrieval.variant, config.retrieval.dense_model)
-    num_docs = int(np.searchsorted(store.question_days, month_start_day(month), side="left"))
-    if not uses_bm25:
-        bm25_index = None
-    elif bm25_index is None:
-        bm25_index = build_or_load_bm25_snapshot(
-            month=month,
-            processed_dir=processed_dir,
-            snapshots_dir=snapshots_dir,
-            store=store,
-            question_bm25_texts=question_bm25_texts,
-            use_cache=use_cache,
-        )
-    if dense_key is None:
-        dense = None
-    else:
-        if dense is None:
-            dense = load_configured_dense_embeddings(config, processed_dir, store)
-        if dense is None or dense.key != dense_key:
-            raise ValueError(f"Variant {config.retrieval.variant!r} needs {dense_key!r} embeddings.")
-        num_docs = dense.prefix_end(month_start_day(month))
-    return TextRetriever(num_docs=num_docs, bm25=bm25_index, dense=dense, rrf_k=config.retrieval.rrf_k)
 
 
 def build_or_load_graph_snapshot(
