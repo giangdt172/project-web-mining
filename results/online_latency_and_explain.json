@@ -1,0 +1,84 @@
+{
+  "month": "2022-01",
+  "num_queries": 100,
+  "pool_size": 23182,
+  "per_tag_cache_build_s": 150.08271878599953,
+  "online_retrieval_ms": {
+    "p50_ms": 19.60135999979684,
+    "p95_ms": 41.607495600192124,
+    "mean_ms": 21.725580620050096
+  },
+  "online_ppr_ms": {
+    "p50_ms": 62.21049449959537,
+    "p95_ms": 98.32237859986888,
+    "mean_ms": 63.26248409996879
+  },
+  "online_total_ms": {
+    "p50_ms": 84.04927199990198,
+    "p95_ms": 125.48491529973944,
+    "mean_ms": 84.98806472001888
+  },
+  "max_abs_diff_online_vs_batched": 1.816369138429863e-10,
+  "worked_path_explainability": {
+    "month": "2022-01",
+    "query_question_id": 70546468,
+    "query_tags": [
+      "tensor",
+      "tensorflow"
+    ],
+    "hit_rank_in_top10": 1,
+    "top1_recommended_user_id": 9657861,
+    "top1_is_ground_truth": true,
+    "top1_ground_truth_relevance": 2,
+    "batched_m4_score": 0.005757436825263302,
+    "decomposition": {
+      "total": 0.005757436966532577,
+      "ret_hop1": 0.0013923681993333215,
+      "tag_hop2": 0.004170486890632963,
+      "ret_hop2_uu": 0.0,
+      "higher_hop3plus": 0.00019458187656629284,
+      "pct_ret_hop1": 24.183820116955214,
+      "pct_tag_hop2": 72.43651845214458,
+      "pct_ret_hop2_uu": 0.0,
+      "pct_higher_hop3plus": 3.379661430900215
+    },
+    "top_contributing_tags": [
+      {
+        "tag": "tensor",
+        "seed_weight": 0.5,
+        "hop2_contribution": 0.004615293386746176
+      },
+      {
+        "tag": "tensorflow",
+        "seed_weight": 0.5,
+        "hop2_contribution": 0.0037256803945197496
+      }
+    ],
+    "top_contributing_retrieved_questions": [
+      {
+        "question_id": 70373342,
+        "seed_weight": 0.021166404317985353,
+        "p_qu": 0.7279828752178602,
+        "hop1_contribution": 0.0003852194968357677
+      },
+      {
+        "question_id": 70419275,
+        "seed_weight": 0.02012920609335282,
+        "p_qu": 0.6769294257102844,
+        "hop1_contribution": 0.000340651298019432
+      },
+      {
+        "question_id": 69839212,
+        "seed_weight": 0.018096251848136423,
+        "p_qu": 0.7510001935151058,
+        "hop1_contribution": 0.00033975721599621364
+      },
+      {
+        "question_id": 69613596,
+        "seed_weight": 0.017953179922487923,
+        "p_qu": 0.7279828752178602,
+        "hop1_contribution": 0.000326740188481908
+      }
+    ]
+  }
+}

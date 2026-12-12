@@ -1,0 +1,249 @@
+{
+  "skipped_tuning": false,
+  "val_tune_months": [
+    "2021-07",
+    "2021-08",
+    "2021-09",
+    "2021-10"
+  ],
+  "num_queries": 5378,
+  "selected": {
+    "kappa_multiplier": 1.0,
+    "damping": 0.5,
+    "tag_seed_idf_alpha": 0.0,
+    "best_eta_m3": 0.05,
+    "m3_accepted_for_m4": false,
+    "m4_eta": 0.0,
+    "question_seed_tau_days": null,
+    "seed_gamma": 0.1,
+    "bm25_top_k": 50
+  },
+  "stage_t1_kappa": [
+    {
+      "kappa_multiplier": 1.0,
+      "ndcg_at_10": 0.21586408976669186
+    },
+    {
+      "kappa_multiplier": 2.0,
+      "ndcg_at_10": 0.21532831639403796
+    },
+    {
+      "kappa_multiplier": 4.0,
+      "ndcg_at_10": 0.21517623348637147
+    }
+  ],
+  "stage_t1_damping": [
+    {
+      "damping": 0.5,
+      "ndcg_at_10": 0.21636627140629905
+    },
+    {
+      "damping": 0.7,
+      "ndcg_at_10": 0.21586408976669186
+    },
+    {
+      "damping": 0.85,
+      "ndcg_at_10": 0.2157524762601164
+    }
+  ],
+  "stage_t1_idf_alpha": [
+    {
+      "tag_seed_idf_alpha": 0.0,
+      "ndcg_at_10": 0.2216028088795737
+    },
+    {
+      "tag_seed_idf_alpha": 0.5,
+      "ndcg_at_10": 0.21636627140629905
+    },
+    {
+      "tag_seed_idf_alpha": 1.0,
+      "ndcg_at_10": 0.21130808914362254
+    }
+  ],
+  "stage_t2_eta": [
+    {
+      "eta": 0.05,
+      "ndcg_at_10": 0.22170359573837645
+    },
+    {
+      "eta": 0.1,
+      "ndcg_at_10": 0.221264919206075
+    },
+    {
+      "eta": 0.2,
+      "ndcg_at_10": 0.22121798615317137
+    },
+    {
+      "eta": 0.3,
+      "ndcg_at_10": 0.22111377506763327
+    }
+  ],
+  "stage_t2_m3_vs_m2": {
+    "hypothesis_id": "val_tune_M3_vs_M2",
+    "system_a": "M3(eta=0.05)",
+    "system_b": "M2",
+    "mean_a": 0.22170359573837645,
+    "mean_b": 0.2216028088795737,
+    "delta_mean": 0.0001007868588027374,
+    "ci_low": -0.0004002108437688306,
+    "ci_high": 0.0006380952673505568,
+    "raw_p_value": 0.7062293770622937,
+    "holm_p_value": 0.7062293770622937,
+    "significant": false
+  },
+  "stage_t3_bm25_seed": [
+    {
+      "question_seed_tau_days": 180.0,
+      "seed_gamma": 0.1,
+      "ndcg_at_10": 0.21734220805169072
+    },
+    {
+      "question_seed_tau_days": 180.0,
+      "seed_gamma": 0.2,
+      "ndcg_at_10": 0.20128035608324002
+    },
+    {
+      "question_seed_tau_days": 180.0,
+      "seed_gamma": 0.3,
+      "ndcg_at_10": 0.18743272583377982
+    },
+    {
+      "question_seed_tau_days": 180.0,
+      "seed_gamma": 0.4,
+      "ndcg_at_10": 0.17594938808176838
+    },
+    {
+      "question_seed_tau_days": 180.0,
+      "seed_gamma": 0.5,
+      "ndcg_at_10": 0.16674375800197827
+    },
+    {
+      "question_seed_tau_days": null,
+      "seed_gamma": 0.1,
+      "ndcg_at_10": 0.2275581726875535
+    },
+    {
+      "question_seed_tau_days": null,
+      "seed_gamma": 0.2,
+      "ndcg_at_10": 0.22196698202753914
+    },
+    {
+      "question_seed_tau_days": null,
+      "seed_gamma": 0.3,
+      "ndcg_at_10": 0.21273286131412408
+    },
+    {
+      "question_seed_tau_days": null,
+      "seed_gamma": 0.4,
+      "ndcg_at_10": 0.20277800043801442
+    },
+    {
+      "question_seed_tau_days": null,
+      "seed_gamma": 0.5,
+      "ndcg_at_10": 0.19326164730570156
+    }
+  ],
+  "config": {
+    "paths": {
+      "raw_dir": "data/raw",
+      "interim_dir": "data/interim/so_bq",
+      "processed_dir": "data/processed/so_bq",
+      "snapshots_dir": "data/snapshots/so_bq",
+      "embeddings_dir": "data/embeddings/so_bq",
+      "reports_dir": "reports/so_bq"
+    },
+    "tag_cluster": {
+      "seed_tags": [
+        "pytorch",
+        "tensorflow",
+        "keras",
+        "cuda",
+        "deep-learning",
+        "machine-learning",
+        "scikit-learn"
+      ],
+      "cooccurrence_threshold": 0.1,
+      "min_tag_count": 10,
+      "target_min_questions": 50000,
+      "target_max_questions": 300000
+    },
+    "labels": {
+      "answer_horizon_days": 7,
+      "vote_horizon_days": 30,
+      "useful_score_threshold": 1,
+      "dump_date": "2022-09-25"
+    },
+    "splits": {
+      "history_start": "2017-01-01",
+      "history_end": "2021-06-30",
+      "val_tune_start": "2021-07-01",
+      "val_tune_end": "2021-10-31",
+      "val_check_start": "2021-11-01",
+      "val_check_end": "2021-12-31",
+      "test_main_start": "2022-01-01",
+      "test_main_end": "2022-09-30",
+      "test_shift_start": null,
+      "test_shift_end": null,
+      "restrict_extraction_to_splits": false
+    },
+    "candidates": {
+      "activity_window_days": 365
+    },
+    "quality": {
+      "epsilon": 0.5,
+      "beta": 2.0,
+      "tau_days": 180.0,
+      "smoothing_m": 10.0,
+      "expertise_variant": "E_prod",
+      "cap_vote_horizon": true
+    },
+    "graph": {
+      "kappa_multiplier": 2.0,
+      "damping": 0.7,
+      "ppr_tol": 1e-07,
+      "ppr_max_iter": 100,
+      "include_asker_answerer": false,
+      "uniform_tag_weights": false,
+      "one_hop_only": false,
+      "tq_temporal": true,
+      "tq_answered_only": true,
+      "qu_undecayed": true,
+      "uu_mode": "competition",
+      "eta": 0.0,
+      "tag_seed_idf_alpha": 0.5
+    },
+    "retrieval": {
+      "variant": "bm25",
+      "dense_model": "sentence-transformers/all-MiniLM-L6-v2",
+      "top_k": 50,
+      "seed_gamma": 0.3,
+      "rrf_k": 60,
+      "question_seed_tau_days": 180.0
+    },
+    "fusion": {
+      "method": "linear",
+      "weights": {
+        "expertise": 0.5,
+        "ppr": 0.5,
+        "text_sim": 0.0
+      },
+      "tie_break_seed": 42
+    },
+    "baselines": {
+      "b0_window_days": 90,
+      "b2_tau_days": 180.0,
+      "b4_damping": 0.5
+    },
+    "evaluation": {
+      "primary_metric": "ndcg@10",
+      "cutoffs": [
+        5,
+        10
+      ],
+      "bootstrap_samples": 1000,
+      "randomization_trials": 10000,
+      "alpha": 0.05,
+      "random_seed": 42
+    }
+  }
+}
