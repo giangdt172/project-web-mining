@@ -119,6 +119,7 @@ def build_query_tag_weights(
     query_tag_matrix: sparse.csr_matrix,
     tag_idf: np.ndarray,
     uniform: bool = False,
+    idf_alpha: float = 1.0,
 ) -> sparse.csr_matrix:
     """Construct row-normalized query tag weight matrix Pi of shape (B, |T|) (Section 4.4).
 
@@ -126,7 +127,13 @@ def build_query_tag_weights(
     """
     q_mat = query_tag_matrix.tocsr().astype(np.float64)
     idf = np.asarray(tag_idf, dtype=np.float64)
-    weights = (idf > 0).astype(np.float64) if uniform else idf
+    alpha = float(idf_alpha)
+    if uniform or alpha == 0.0:
+        weights = (idf > 0).astype(np.float64)
+    else:
+        weights = np.zeros_like(idf, dtype=np.float64)
+        pos = idf > 0
+        weights[pos] = np.power(idf[pos], alpha)
 
     pi = q_mat @ sparse.diags(weights)
     pi = pi.tocsr()

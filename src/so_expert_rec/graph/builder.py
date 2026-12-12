@@ -94,16 +94,22 @@ def build_transition_graph(
     asker_answerer_adj: sparse.csr_matrix | None = None,
     answer_q_tau: np.ndarray | None = None,
     kappa_override: float | None = None,
+    tag_question_weights: sparse.csr_matrix | None = None,
+    user_user_adj: sparse.csr_matrix | None = None,
+    eta: float | None = None,
 ) -> HeterogeneousGraph:
     """Assemble sub-stochastic transition matrix P and its CSR transpose P^T (Section 5.1).
 
     Node ordering: Tags `[0, |T|)`, Questions `[|T|, |T|+|Q|)`, Users `[|T|+|Q|, N)`.
 
     Edges:
-    - Tag -> Question: `1 / |Q_t|` over the tag's questions in S_M.
+    - Tag -> Question: `1 / |Q_t|` over the tag's questions in S_M, or row-normalized
+      `tag_question_weights` when provided.
     - Question -> User: `sum_{a in A(q), u} q_tau(a) / (sum_{a in A(q)} q_tau(a) + kappa)`.
     - User -> Tag: `E_sum(u, t) / sum_{t'} E_sum(u, t')`.
-    - Optional User -> User (`asker_answerer_adj`): combined with User -> Tag before row normalization.
+    - Optional User -> User (`user_user_adj` or `asker_answerer_adj`): either convex-combined
+      via `eta` when `eta` is provided, or combined with User -> Tag before joint row
+      normalization when `eta is None`.
 
     Rows summing to < 1 (`kappa` leak, unanswered questions, inactive tags/users) are absorbed,
     not renormalized. Set `unweighted=True` (forces all weights to 1 and `kappa=0`) for baseline B4.
@@ -118,9 +124,16 @@ def build_transition_graph(
             f"user_tag_esum shape {(u_rows, t_cols)} incompatible with (|U|={num_users}, |T|={num_tags})"
         )
 
-    # 1. Tag -> Question: always uniform 1 / |Q_t| over questions bearing tag t
-    tq_bin = _binarize_positive_csr(tag_question_adj)
-    p_tq = _row_normalize_csr(tq_bin, extra_denom=0.0)
+    # 1. Tag -> Question: weighted if tag_question_weights provided, else uniform 1 / |Q_t|
+    if tag_question_weights is not None:
+        if tag_question_weights.shape != (num_tags, num_questions):
+            raise ValueError(
+                f"tag_question_weights shape {tag_question_weights.shape} != ({num_tags}, {num_questions})"
+            )
+        p_tq = _row_normalize_csr(_nonneg_csr(tag_question_weights), extra_denom=0.0)
+    else:
+        tq_bin = _binarize_positive_csr(tag_question_adj)
+        p_tq = _row_normalize_csr(tq_bin, extra_denom=0.0)
 
     # 2. Question -> User: weighted with kappa leak, or unweighted (B4: weights=1, kappa=0)
     if unweighted:
@@ -141,15 +154,42 @@ def build_transition_graph(
             kappa = max(0.0, float(kappa_multiplier) * median_q)
         p_qu = _row_normalize_csr(qu_mat, extra_denom=kappa)
 
-    # 3. User -> Tag (plus optional Asker -> Answerer ablation edges)
+    # 3. User -> Tag (plus optional User -> User edges)
     ut_raw = _binarize_positive_csr(user_tag_esum) if unweighted else _nonneg_csr(user_tag_esum)
     p_uu: sparse.csr_matrix | None = None
-    if asker_answerer_adj is not None:
-        if asker_answerer_adj.shape != (num_users, num_users):
+    uu_input = user_user_adj if user_user_adj is not None else asker_answerer_adj
+    if uu_input is not None and eta is not None:
+        eta_val = float(eta)
+        if not (0.0 <= eta_val <= 1.0):
+            raise ValueError(f"Invalid eta {eta!r}; expected value in [0.0, 1.0]")
+        if uu_input.shape != (num_users, num_users):
             raise ValueError(
-                f"asker_answerer_adj shape {asker_answerer_adj.shape} != ({num_users}, {num_users})"
+                f"user_user_adj shape {uu_input.shape} != ({num_users}, {num_users})"
             )
-        uu_raw = _binarize_positive_csr(asker_answerer_adj) if unweighted else _nonneg_csr(asker_answerer_adj)
+        if eta_val == 0.0:
+            p_ut = _row_normalize_csr(ut_raw, extra_denom=0.0)
+            p_uu = None
+        else:
+            ut_norm = _row_normalize_csr(ut_raw, extra_denom=0.0)
+            uu_raw = _binarize_positive_csr(uu_input) if unweighted else _nonneg_csr(uu_input)
+            uu_norm = _row_normalize_csr(uu_raw, extra_denom=0.0)
+            has_ut = np.diff(ut_norm.indptr) > 0
+            has_uu = np.diff(uu_norm.indptr) > 0
+            both = has_ut & has_uu
+            ut_scale = np.where(both, 1.0 - eta_val, np.where(has_ut, 1.0, 0.0))
+            uu_scale = np.where(both, eta_val, np.where(has_uu, 1.0, 0.0))
+            p_ut = (sparse.diags(ut_scale) @ ut_norm).tocsr()
+            p_ut.eliminate_zeros()
+            p_uu = (sparse.diags(uu_scale) @ uu_norm).tocsr()
+            p_uu.eliminate_zeros()
+            if p_uu.nnz == 0:
+                p_uu = None
+    elif uu_input is not None and eta is None:
+        if uu_input.shape != (num_users, num_users):
+            raise ValueError(
+                f"asker_answerer_adj shape {uu_input.shape} != ({num_users}, {num_users})"
+            )
+        uu_raw = _binarize_positive_csr(uu_input) if unweighted else _nonneg_csr(uu_input)
         row_sums = (
             np.asarray(ut_raw.sum(axis=1)).ravel()
             + np.asarray(uu_raw.sum(axis=1)).ravel()

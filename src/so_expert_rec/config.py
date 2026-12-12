@@ -89,6 +89,12 @@ class GraphConfig:
     include_asker_answerer: bool = False
     uniform_tag_weights: bool = False
     one_hop_only: bool = False
+    tq_temporal: bool = False
+    tq_answered_only: bool = False
+    qu_undecayed: bool = False
+    uu_mode: str = "none"
+    eta: float = 0.0
+    tag_seed_idf_alpha: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,7 @@ class RetrievalConfig:
     top_k: int = 50
     seed_gamma: float = 0.4
     rrf_k: int = 60
+    question_seed_tau_days: float | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +220,14 @@ def load_config(path: Path) -> ExperimentConfig:
     )
 
     g_d = _section(raw, "graph")
+    uu_mode = str(g_d.get("uu_mode", "none"))
+    if uu_mode not in {"none", "competition", "asker_answerer"}:
+        raise ValueError(
+            f"Invalid graph.uu_mode {uu_mode!r}; expected one of 'none', 'competition', 'asker_answerer'"
+        )
+    eta = float(g_d.get("eta", 0.0))
+    if not (0.0 <= eta <= 1.0):
+        raise ValueError(f"Invalid graph.eta {eta!r}; expected value in [0.0, 1.0]")
     graph = GraphConfig(
         kappa_multiplier=float(g_d.get("kappa_multiplier", 1.0)),
         damping=float(g_d.get("damping", 0.5)),
@@ -221,15 +236,23 @@ def load_config(path: Path) -> ExperimentConfig:
         include_asker_answerer=bool(g_d.get("include_asker_answerer", False)),
         uniform_tag_weights=bool(g_d.get("uniform_tag_weights", False)),
         one_hop_only=bool(g_d.get("one_hop_only", False)),
+        tq_temporal=bool(g_d.get("tq_temporal", False)),
+        tq_answered_only=bool(g_d.get("tq_answered_only", False)),
+        qu_undecayed=bool(g_d.get("qu_undecayed", False)),
+        uu_mode=uu_mode,
+        eta=eta,
+        tag_seed_idf_alpha=float(g_d.get("tag_seed_idf_alpha", 1.0)),
     )
 
     r_d = _section(raw, "retrieval")
+    q_tau_val = r_d.get("question_seed_tau_days", None)
     retrieval = RetrievalConfig(
         variant=str(r_d.get("variant", "bm25")),
         dense_model=str(r_d.get("dense_model", "sentence-transformers/all-MiniLM-L6-v2")),
         top_k=int(r_d.get("top_k", 50)),
         seed_gamma=float(r_d.get("seed_gamma", 0.4)),
         rrf_k=int(r_d.get("rrf_k", 60)),
+        question_seed_tau_days=None if q_tau_val is None else float(q_tau_val),
     )
 
     f_d = _section(raw, "fusion")
@@ -298,6 +321,22 @@ def cache_key_for_stage(stage: str, config: ExperimentConfig) -> str:
         "kappa_multiplier": config.graph.kappa_multiplier,
         "include_asker_answerer": config.graph.include_asker_answerer,
     }
+    if (
+        config.graph.tq_temporal
+        or config.graph.tq_answered_only
+        or config.graph.qu_undecayed
+        or config.graph.uu_mode != "none"
+        or config.graph.eta != 0.0
+    ):
+        graph_payload.update(
+            {
+                "tq_temporal": config.graph.tq_temporal,
+                "tq_answered_only": config.graph.tq_answered_only,
+                "qu_undecayed": config.graph.qu_undecayed,
+                "uu_mode": config.graph.uu_mode,
+                "eta": config.graph.eta,
+            }
+        )
     ppr_payload = {
         **graph_payload,
         "damping": config.graph.damping,
@@ -314,6 +353,10 @@ def cache_key_for_stage(stage: str, config: ExperimentConfig) -> str:
             else None
         ),
     }
+    if config.graph.tag_seed_idf_alpha != 1.0:
+        ppr_payload["tag_seed_idf_alpha"] = config.graph.tag_seed_idf_alpha
+    if config.retrieval.question_seed_tau_days is not None:
+        ppr_payload["question_seed_tau_days"] = config.retrieval.question_seed_tau_days
     fusion_payload = {
         **ppr_payload,
         "expertise_variant": config.quality.expertise_variant,

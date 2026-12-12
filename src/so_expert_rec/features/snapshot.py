@@ -374,6 +374,22 @@ def build_or_load_snapshot(
     )
 
 
+def load_asker_by_qid(processed_dir: Path) -> dict[int, int]:
+    """Load `{question_id: asker_id}` mapping from `eval_queries.parquet` (empty dict if missing)."""
+    eq_path = Path(processed_dir) / "eval_queries.parquet"
+    if not eq_path.exists():
+        return {}
+    con = duckdb.connect()
+    try:
+        rows = con.execute(
+            "SELECT question_id::BIGINT, asker_id FROM read_parquet(?) WHERE asker_id IS NOT NULL",
+            [str(eq_path)],
+        ).fetchall()
+    finally:
+        con.close()
+    return {int(qid): int(aid) for qid, aid in rows}
+
+
 def _build_asker_answerer_adj(
     processed_dir: Path,
     store: PrecomputedStore,
@@ -386,15 +402,7 @@ def _build_asker_answerer_adj(
     eq_path = Path(processed_dir) / "eval_queries.parquet"
     if not eq_path.exists() or len(ans_q_idx) == 0:
         return None
-    con = duckdb.connect()
-    try:
-        rows = con.execute(
-            "SELECT question_id::BIGINT, asker_id FROM read_parquet(?) WHERE asker_id IS NOT NULL",
-            [str(eq_path)],
-        ).fetchall()
-    finally:
-        con.close()
-    asker_by_qid = {int(qid): int(aid) for qid, aid in rows}
+    asker_by_qid = load_asker_by_qid(processed_dir)
     q_asker_idx = np.full(snap.num_questions, -1, dtype=np.int32)
     for qi in range(snap.num_questions):
         aid = asker_by_qid.get(int(store.question_ids[qi]))
@@ -419,6 +427,36 @@ def _build_asker_answerer_adj(
     return mat
 
 
+def _filter_and_build_question_user(
+    store: PrecomputedStore,
+    snapshot: MonthlySnapshot,
+    answer_weights: np.ndarray,
+    unweighted: bool = False,
+) -> tuple[sparse.csr_matrix, np.ndarray, np.ndarray, np.ndarray]:
+    """Filter answers to valid snapshot questions and build `(|Q_M| x |U|)` CSR matrix."""
+    n_ans = snapshot.num_answers
+    if n_ans > 0 and snapshot.num_questions > 0:
+        raw_q_idx = store.answer_question_idx[:n_ans]
+        raw_u_idx = store.answer_user_idx[:n_ans]
+        valid = (raw_q_idx >= 0) & (raw_q_idx < snapshot.num_questions)
+        ans_q_idx = raw_q_idx[valid]
+        ans_u_idx = raw_u_idx[valid]
+        qu_weights = np.ones(len(ans_q_idx), dtype=np.float64) if unweighted else answer_weights[valid]
+        question_user_mat = sparse.csr_matrix(
+            (qu_weights, (ans_q_idx.astype(np.int64), ans_u_idx.astype(np.int64))),
+            shape=(snapshot.num_questions, snapshot.num_users),
+        )
+        question_user_mat.sum_duplicates()
+        return question_user_mat, ans_q_idx, ans_u_idx, valid
+
+    return (
+        sparse.csr_matrix((snapshot.num_questions, snapshot.num_users), dtype=np.float64),
+        np.empty(0, dtype=np.int32),
+        np.empty(0, dtype=np.int32),
+        np.empty(0, dtype=bool),
+    )
+
+
 def build_snapshot_question_user_qtau(
     store: PrecomputedStore,
     snapshot: MonthlySnapshot,
@@ -429,28 +467,258 @@ def build_snapshot_question_user_qtau(
     Strictly includes only answers `< snapshot.num_answers` whose parent question is `< snapshot.num_questions`.
     Returns `(question_user_qtau, valid_ans_q_idx, valid_ans_u_idx, valid_ans_q_tau)`.
     """
-    n_ans = snapshot.num_answers
-    if n_ans > 0 and snapshot.num_questions > 0:
-        raw_q_idx = store.answer_question_idx[:n_ans]
-        raw_u_idx = store.answer_user_idx[:n_ans]
-        valid = (raw_q_idx >= 0) & (raw_q_idx < snapshot.num_questions)
-        ans_q_idx = raw_q_idx[valid]
-        ans_u_idx = raw_u_idx[valid]
-        ans_q_tau = snapshot.q_tau[valid]
-        qu_weights = np.ones(len(ans_q_idx), dtype=np.float64) if unweighted else ans_q_tau
-        question_user_qtau = sparse.csr_matrix(
-            (qu_weights, (ans_q_idx.astype(np.int64), ans_u_idx.astype(np.int64))),
-            shape=(snapshot.num_questions, snapshot.num_users),
-        )
-        question_user_qtau.sum_duplicates()
-        return question_user_qtau, ans_q_idx, ans_u_idx, ans_q_tau
-
-    return (
-        sparse.csr_matrix((snapshot.num_questions, snapshot.num_users), dtype=np.float64),
-        np.empty(0, dtype=np.int32),
-        np.empty(0, dtype=np.int32),
-        np.empty(0, dtype=np.float64),
+    question_user_qtau, ans_q_idx, ans_u_idx, valid = _filter_and_build_question_user(
+        store=store,
+        snapshot=snapshot,
+        answer_weights=snapshot.q_tau,
+        unweighted=unweighted,
     )
+    ans_q_tau = snapshot.q_tau[valid] if len(valid) > 0 else np.empty(0, dtype=np.float64)
+    return question_user_qtau, ans_q_idx, ans_u_idx, ans_q_tau
+
+
+def build_snapshot_question_user_qraw(
+    store: PrecomputedStore,
+    snapshot: MonthlySnapshot,
+    config: ExperimentConfig,
+    unweighted: bool = False,
+) -> tuple[sparse.csr_matrix, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build point-in-time `(|Q_M| x |U|)` matrix using undecayed `q_raw(a; M)`.
+
+    Returns `(question_user_qraw, ans_q_idx, ans_u_idx, ans_q_raw, ans_accepted)`.
+    """
+    ans_idx, score_m, accepted_m = compute_snapshot_answer_scores(
+        cumulative_votes=store.cum_votes,
+        snapshot_day=snapshot.snapshot_day,
+        vote_horizon_days=config.labels.vote_horizon_days,
+        cap_vote_horizon=config.quality.cap_vote_horizon,
+    )
+    q_raw, _, _ = compute_answer_quality(
+        score_m=score_m,
+        accepted_m=accepted_m,
+        answer_age_days=np.zeros(len(ans_idx), dtype=np.float64),
+        epsilon=config.quality.epsilon,
+        beta=config.quality.beta,
+        tau_days=None,
+    )
+    n_ans = snapshot.num_answers
+    q_raw_prefix = q_raw[:n_ans]
+    acc_prefix = accepted_m[:n_ans]
+    question_user_qraw, ans_q_idx, ans_u_idx, valid = _filter_and_build_question_user(
+        store=store,
+        snapshot=snapshot,
+        answer_weights=q_raw_prefix,
+        unweighted=unweighted,
+    )
+    if len(valid) == 0:
+        return (
+            question_user_qraw,
+            ans_q_idx,
+            ans_u_idx,
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int8),
+        )
+    return question_user_qraw, ans_q_idx, ans_u_idx, q_raw_prefix[valid], acc_prefix[valid]
+
+
+def build_temporal_tag_question_weights(
+    store: PrecomputedStore,
+    snapshot: MonthlySnapshot,
+    tau_days: float | None,
+    answered_only: bool = True,
+    ans_q_idx: np.ndarray | None = None,
+) -> sparse.csr_matrix:
+    """Build point-in-time `(|T| x |Q_M|)` temporally decayed and degree-weighted Tag -> Question weights."""
+    n_q = snapshot.num_questions
+    if n_q == 0:
+        return sparse.csr_matrix((snapshot.num_tags, 0), dtype=np.float64)
+
+    qt_sub = store.qt_matrix[:n_q].tocsr().astype(np.float64, copy=False)
+    q_tag_deg = np.maximum(1.0, np.asarray(qt_sub.sum(axis=1)).ravel())
+    q_age = np.maximum(0.0, float(snapshot.snapshot_day) - store.question_days[:n_q].astype(np.float64))
+    q_decay = np.exp(-q_age / float(tau_days)) if tau_days is not None else np.ones(n_q, dtype=np.float64)
+    q_w = q_decay / q_tag_deg
+
+    if answered_only:
+        ans_mask = np.zeros(n_q, dtype=bool)
+        if ans_q_idx is not None and len(ans_q_idx) > 0:
+            valid_q = ans_q_idx[(ans_q_idx >= 0) & (ans_q_idx < n_q)]
+            ans_mask[valid_q] = True
+        q_w = np.where(ans_mask, q_w, 0.0)
+
+    mat = (sparse.diags(q_w) @ qt_sub).T.tocsr()
+    mat.eliminate_zeros()
+    return mat
+
+
+def build_competition_uu_adj(
+    store: PrecomputedStore,
+    snapshot: MonthlySnapshot,
+    ans_q_idx: np.ndarray,
+    ans_u_idx: np.ndarray,
+    ans_q_raw: np.ndarray,
+    ans_accepted: np.ndarray,
+    tau_days: float | None,
+) -> sparse.csr_matrix:
+    """Build point-in-time Competition (`Loser -> Winner`) adjacency `(|U| x |U|)` on multi-answer questions."""
+    n_u = snapshot.num_users
+    if len(ans_q_idx) == 0 or n_u == 0:
+        return sparse.csr_matrix((n_u, n_u), dtype=np.float64)
+
+    order = np.argsort(ans_q_idx, kind="mergesort")
+    q_sorted = ans_q_idx[order]
+    u_sorted = ans_u_idx[order]
+    qraw_sorted = ans_q_raw[order]
+    acc_sorted = ans_accepted[order]
+
+    change = np.flatnonzero(q_sorted[1:] != q_sorted[:-1]) + 1
+    starts = np.concatenate(([0], change))
+    ends = np.concatenate((change, [len(q_sorted)]))
+
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+
+    for start, end in zip(starts, ends):
+        if end - start < 2:
+            continue
+        best_q: dict[int, float] = {}
+        best_acc: dict[int, int] = {}
+        for idx in range(int(start), int(end)):
+            u = int(u_sorted[idx])
+            qr = float(qraw_sorted[idx])
+            ac = int(acc_sorted[idx])
+            if u not in best_q:
+                best_q[u] = qr
+                best_acc[u] = ac
+            else:
+                if qr > best_q[u]:
+                    best_q[u] = qr
+                if ac > best_acc[u]:
+                    best_acc[u] = ac
+        if len(best_q) < 2:
+            continue
+
+        q = int(q_sorted[start])
+        age_q = max(0.0, float(snapshot.snapshot_day) - float(store.question_days[q]))
+        decay = float(np.exp(-age_q / float(tau_days))) if tau_days is not None else 1.0
+
+        users = list(best_q.keys())
+        m = len(users)
+        for a in range(m):
+            u_i = users[a]
+            q_i = best_q[u_i]
+            acc_i = best_acc[u_i]
+            for b in range(a + 1, m):
+                u_j = users[b]
+                q_j = best_q[u_j]
+                acc_j = best_acc[u_j]
+                if q_j > q_i:
+                    rows.append(u_i)
+                    cols.append(u_j)
+                    vals.append((q_j - q_i) * decay)
+                elif q_i > q_j:
+                    rows.append(u_j)
+                    cols.append(u_i)
+                    vals.append((q_i - q_j) * decay)
+                elif acc_j > acc_i:
+                    rows.append(u_i)
+                    cols.append(u_j)
+                    vals.append(0.5 * decay)
+                elif acc_i > acc_j:
+                    rows.append(u_j)
+                    cols.append(u_i)
+                    vals.append(0.5 * decay)
+
+    if not rows:
+        return sparse.csr_matrix((n_u, n_u), dtype=np.float64)
+
+    mat = sparse.csr_matrix(
+        (
+            np.asarray(vals, dtype=np.float64),
+            (np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)),
+        ),
+        shape=(n_u, n_u),
+    )
+    mat.sum_duplicates()
+    mat.eliminate_zeros()
+    return mat
+
+
+def build_full_asker_answerer_graph(
+    processed_dir: Path,
+    store: PrecomputedStore,
+    snapshot: MonthlySnapshot,
+    ans_q_idx: np.ndarray,
+    ans_u_idx: np.ndarray,
+    ans_weights: np.ndarray,
+    asker_by_qid: dict[int, int] | None = None,
+) -> tuple[sparse.csr_matrix, np.ndarray, dict[int, int]]:
+    """Build full Asker -> Answerer graph `G_UU^full` over `V_UU = U_ask,M U U_ans,M`.
+
+    `store.user_ids` occupy exact indices `0 .. num_ans_users - 1`; askers on questions
+    `< snapshot.num_questions` absent from `store.user_to_idx` are appended in sorted order.
+    Returns `(adj_full, node_user_ids, user_to_node_idx)`.
+    """
+    if asker_by_qid is None:
+        asker_by_qid = load_asker_by_qid(processed_dir)
+
+    num_ans_users = len(store.user_ids)
+    extra_askers_set: set[int] = set()
+    q_asker_ids: list[int | None] = [None] * snapshot.num_questions
+    for qi in range(snapshot.num_questions):
+        aid = asker_by_qid.get(int(store.question_ids[qi]))
+        q_asker_ids[qi] = aid
+        if aid is not None and aid not in store.user_to_idx:
+            extra_askers_set.add(aid)
+
+    extra_sorted = sorted(extra_askers_set)
+    if extra_sorted:
+        node_user_ids = np.concatenate(
+            [store.user_ids.astype(np.int64, copy=False), np.asarray(extra_sorted, dtype=np.int64)]
+        )
+    else:
+        node_user_ids = np.asarray(store.user_ids, dtype=np.int64).copy()
+
+    user_to_node_idx = dict(store.user_to_idx)
+    for offset, uid in enumerate(extra_sorted):
+        user_to_node_idx[uid] = num_ans_users + offset
+
+    num_total = len(node_user_ids)
+    if len(ans_q_idx) == 0 or snapshot.num_questions == 0:
+        return (
+            sparse.csr_matrix((num_total, num_total), dtype=np.float64),
+            node_user_ids,
+            user_to_node_idx,
+        )
+
+    q_asker_node = np.full(snapshot.num_questions, -1, dtype=np.int64)
+    for qi, aid in enumerate(q_asker_ids):
+        if aid is not None:
+            q_asker_node[qi] = user_to_node_idx[aid]
+
+    q_idx = np.asarray(ans_q_idx, dtype=np.int64)
+    in_bounds = (q_idx >= 0) & (q_idx < snapshot.num_questions)
+    askers = np.full(len(q_idx), -1, dtype=np.int64)
+    askers[in_bounds] = q_asker_node[q_idx[in_bounds]]
+
+    answerers = np.asarray(ans_u_idx, dtype=np.int64)
+    weights = np.asarray(ans_weights, dtype=np.float64)
+    valid = (askers >= 0) & (askers != answerers) & (weights > 0.0)
+    if not np.any(valid):
+        return (
+            sparse.csr_matrix((num_total, num_total), dtype=np.float64),
+            node_user_ids,
+            user_to_node_idx,
+        )
+
+    adj_full = sparse.csr_matrix(
+        (weights[valid], (askers[valid], answerers[valid])),
+        shape=(num_total, num_total),
+    )
+    adj_full.sum_duplicates()
+    adj_full.eliminate_zeros()
+    return adj_full, node_user_ids, user_to_node_idx
 
 
 def load_question_bm25_texts(processed_dir: Path, store: PrecomputedStore) -> list[str]:
@@ -574,8 +842,17 @@ def build_or_load_graph_snapshot(
     Enforces strict `< YYYY-MM-01` point-in-time boundaries across Tag -> Question,
     Question -> User, and User -> Tag edges (Section 3 & Section 5.1).
     """
+    tq_temporal = bool(getattr(config.graph, "tq_temporal", False))
+    tq_answered_only = bool(getattr(config.graph, "tq_answered_only", False))
+    qu_undecayed = bool(getattr(config.graph, "qu_undecayed", False))
+    uu_mode = str(getattr(config.graph, "uu_mode", "none"))
+    eta = float(getattr(config.graph, "eta", 0.0))
+
     if unweighted:
-        cache_key = "graph_unweighted_aa" if config.graph.include_asker_answerer else "graph_unweighted"
+        if tq_temporal or tq_answered_only:
+            cache_key = f"graph_unweighted_{cache_key_for_stage('graph', config)}"
+        else:
+            cache_key = "graph_unweighted_aa" if config.graph.include_asker_answerer else "graph_unweighted"
     else:
         cache_key = cache_key_for_stage("graph", config)
 
@@ -599,19 +876,94 @@ def build_or_load_graph_snapshot(
     tag_question_adj = store.qt_matrix[: snapshot.num_questions].T.tocsr()
 
     # 2. Question -> User strictly for answers & parent questions in S_M
-    question_user_qtau, ans_q_idx, ans_u_idx, ans_q_tau = build_snapshot_question_user_qtau(
-        store=store,
-        snapshot=snapshot,
-        unweighted=unweighted,
-    )
+    ans_q_raw: np.ndarray | None = None
+    ans_accepted: np.ndarray | None = None
+    ans_q_tau: np.ndarray | None = None
+
+    if qu_undecayed and not unweighted:
+        question_user_mat, ans_q_idx, ans_u_idx, ans_q_weights, ans_accepted = (
+            build_snapshot_question_user_qraw(
+                store=store,
+                snapshot=snapshot,
+                config=config,
+                unweighted=False,
+            )
+        )
+        ans_q_raw = ans_q_weights
+    else:
+        question_user_mat, ans_q_idx, ans_u_idx, ans_q_tau = build_snapshot_question_user_qtau(
+            store=store,
+            snapshot=snapshot,
+            unweighted=unweighted,
+        )
+        ans_q_weights = ans_q_tau
+        if uu_mode == "competition" and eta > 0.0:
+            _, _, _, ans_q_raw, ans_accepted = build_snapshot_question_user_qraw(
+                store=store,
+                snapshot=snapshot,
+                config=config,
+                unweighted=False,
+            )
+
+    if tq_temporal or tq_answered_only:
+        tag_question_weights = build_temporal_tag_question_weights(
+            store=store,
+            snapshot=snapshot,
+            tau_days=config.quality.tau_days if tq_temporal else None,
+            answered_only=tq_answered_only,
+            ans_q_idx=ans_q_idx,
+        )
+    else:
+        tag_question_weights = None
 
     # 3. User -> Tag from snapshot E_sum (shape |T| x |U| -> transpose to |U| x |T|)
     user_tag_esum = snapshot.expertise.e_sum.T.tocsr()
 
-    # 4. Optional Asker -> Answerer ablation edges
+    # 4. Optional User -> User edges (v4 competition / asker_answerer or legacy v3 ablation)
     asker_answerer_adj = None
-    if config.graph.include_asker_answerer:
+    user_user_adj = None
+    uu_eta = None
+
+    if uu_mode == "competition" and eta > 0.0:
+        assert ans_q_raw is not None and ans_accepted is not None
+        user_user_adj = build_competition_uu_adj(
+            store=store,
+            snapshot=snapshot,
+            ans_q_idx=ans_q_idx,
+            ans_u_idx=ans_u_idx,
+            ans_q_raw=ans_q_raw,
+            ans_accepted=ans_accepted,
+            tau_days=config.quality.tau_days,
+        )
+        uu_eta = eta
+    elif uu_mode == "asker_answerer" and eta > 0.0:
+        if ans_q_tau is None and not unweighted:
+            _, _, _, ans_q_tau = build_snapshot_question_user_qtau(
+                store=store,
+                snapshot=snapshot,
+                unweighted=False,
+            )
         w_aa = np.ones(len(ans_q_idx), dtype=np.float64) if unweighted else ans_q_tau
+        assert w_aa is not None
+        user_user_adj = _build_asker_answerer_adj(
+            processed_dir=processed_dir,
+            store=store,
+            snap=snapshot,
+            ans_q_idx=ans_q_idx,
+            ans_u_idx=ans_u_idx,
+            ans_weights=w_aa,
+        )
+        if user_user_adj is not None:
+            uu_eta = eta
+    elif config.graph.include_asker_answerer:
+        if ans_q_tau is None and not unweighted:
+            _, _, _, ans_q_tau = build_snapshot_question_user_qtau(
+                store=store,
+                snapshot=snapshot,
+                unweighted=False,
+            )
+        w_aa = np.ones(len(ans_q_idx), dtype=np.float64) if unweighted else ans_q_tau
+        assert w_aa is not None
         asker_answerer_adj = _build_asker_answerer_adj(
             processed_dir=processed_dir,
             store=store,
@@ -621,14 +973,23 @@ def build_or_load_graph_snapshot(
             ans_weights=w_aa,
         )
 
+    extra_kwargs: dict[str, object] = {}
+    if tag_question_weights is not None:
+        extra_kwargs["tag_question_weights"] = tag_question_weights
+    if user_user_adj is not None:
+        extra_kwargs["user_user_adj"] = user_user_adj
+    if uu_eta is not None:
+        extra_kwargs["eta"] = uu_eta
+
     graph = build_transition_graph(
         tag_question_adj=tag_question_adj,
-        question_user_qtau=question_user_qtau,
+        question_user_qtau=question_user_mat,
         user_tag_esum=user_tag_esum,
         kappa_multiplier=0.0 if unweighted else config.graph.kappa_multiplier,
         unweighted=unweighted,
         asker_answerer_adj=asker_answerer_adj,
-        answer_q_tau=None if unweighted else ans_q_tau,
+        answer_q_tau=None if unweighted else ans_q_weights,
+        **extra_kwargs,
     )
 
     if use_cache:
